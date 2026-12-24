@@ -1,0 +1,465 @@
+// 武将特效 · 触发规则表与规则技能生成（FX_RULES / buildRuleSkill）
+import { game, _status } from "../../../noname.js";
+import { FX_WEIYAN_LOSE, FX_WEIYAN_AWAKEN, FX_WEIYAN_SKIN, FX_TSJ_SKIN_ANIM } from "./data.js";
+import { stopBgmEffect } from "./audio.js";
+import { playEffect, holdForFx } from "./media.js";
+import { setTingweiHold, refreshXiongziArt } from "./handfx.js";
+import { pushTriggerLog } from "./settings.js";
+
+// 势周瑜技能名特效选色：火形态（雄姿选选项一 → storage …2）= 红，水形态（选选项二 → …1）= 蓝；
+// 两个都没置（还没发动雄姿）= null → 不播
+function szySkillNameMedia(player, name) {
+	const storage = (player && player.storage) || {};
+	if (storage.potchiyun2 || storage.potyanhui2 || storage.potfentao2) {
+		return `szy_${name}_fire`;
+	}
+	if (storage.potchiyun1 || storage.potyanhui1 || storage.potfentao1) {
+		return `szy_${name}_water`;
+	}
+	return null;
+}
+
+// 每条规则 = 一个武将 + 一个技能 + 一个触发点
+// char 为空数组表示任意角色触发该技能都播放；point 可为 costAfter / After / 任意引擎事件名
+// option 用于按选择结果分播：key 取事件上的 result 字段名，map 把取值映射到素材
+export const FX_RULES = [
+	// 势周瑜阵亡：立即交还本体背景音
+	{
+		id: "tex_fx_szy_die",
+		char: ["pot_zhouyu"],
+		skill: "pot_zhouyu",
+		point: "dieAfter",
+		stopBgm: true,
+	},
+	{
+		char: ["pot_zhouyu"],
+		skill: "potxiongzi",
+		point: "costAfter",
+		option: {
+			key: "cost_data",
+			map: {
+				保留选项一: "szy_huo",
+				保留选项二: "szy_shui",
+			},
+		},
+		// 选项式 media 无法静态推导，预载时直接声明可能用到的键
+		preload: ["szy_huo", "szy_shui"],
+	},
+	// 势周瑜「雄姿」艺术字换色：选项选完、content 把形态写进 storage 之后立刻刷一次（不等 500ms 轮询）
+	{
+		id: "tex_fx_szy_xiongzi_art",
+		char: ["pot_zhouyu"],
+		skill: "potxiongzi",
+		point: "After",
+		refresh: () => refreshXiongziArt(),
+	},
+	// 势周瑜「亮剑」：自己的准备阶段开始前播放（整局一次）
+	{
+		id: "tex_fx_szy_enter",
+		char: ["pot_zhouyu"],
+		skill: "pot_zhouyu",
+		point: "phaseZhunbeiBegin",
+		once: true,
+		media: "szy_enter",
+	},
+	// 势魏延「壮誓」横幅：发动后播放，按是否已觉醒选不同图集
+	{
+		id: "tex_fx_wy_zhuangshi",
+		char: ["pot_weiyan"],
+		skill: "potzhuangshi",
+		point: "After",
+		media: (event, player) => (player.skin && player.skin.name === FX_WEIYAN_SKIN ? FX_WEIYAN_AWAKEN : FX_WEIYAN_LOSE),
+		preload: ["wy_tongchang", "wy_yinzhan"],
+	},
+	// 势魏延「忠傲」：使命成功/失败后播放对应演出
+	{
+		id: "tex_fx_wy_zhongao_achieve",
+		char: ["pot_weiyan"],
+		skill: "potzhongao_achieve",
+		point: "After",
+		media: "wy_zhongao_achieve",
+	},
+	{
+		id: "tex_fx_wy_zhongao_fail",
+		char: ["pot_weiyan"],
+		skill: "potzhongao_fail",
+		point: "After",
+		// 不排队：碎裂动画（Begin 那一下）已经在播了，不能等它播完（1 秒）才轮到横幅
+		keepPrevious: true,
+		media: "wy_zhongao_fail",
+	},
+	// 手杀曹髦阵亡（死亡前）
+	{
+		id: "tex_fx_cm_die",
+		char: ["mb_caomao"],
+		skill: "mb_caomao",
+		point: "dieBefore",
+		media: "cm_zhenwang",
+	},
+	// 手杀曹髦发动「决进」时（useSkill 触发点：确认使用之后、contentBefore/结算之前）
+	// 之前挂的 useSkillBegin 太早（还没确定使用就播了）
+	{
+		id: "tex_fx_cm_juejin",
+		char: ["mb_caomao"],
+		skill: "mbjuejin",
+		point: "useSkill",
+		filter: (event) => event.skill === "mbjuejin",
+		media: "cm_juejin",
+	},
+	// 玄司马昭发动「昭凶」时
+	{
+		id: "tex_fx_xzsz_zhaoxiong",
+		char: ["mb_simazhao"],
+		skill: "mbzhaoxiong",
+		point: "Begin",
+		media: "xzsz_zhaoxiong",
+	},
+	// 势太史慈发动「振锋」：按换过的将面选横幅
+	{
+		id: "tex_fx_tsj_zhenfeng",
+		char: ["pot_taishici"],
+		skill: "potzhenfeng_backup",
+		point: "After",
+		media: (event, player) => {
+			const skinName = player.skin && player.skin.name;
+			return FX_TSJ_SKIN_ANIM[skinName] || "tsj_banner1";
+		},
+		preload: ["tsj_banner1", "tsj_banner2", "tsj_banner3", "tsj_banner4"],
+	},
+	// 势赵云「武翊」：视为使用【杀】/【闪】时播对应特效
+	// 杀、闪在 noname 里都走 useCard（standard.js：闪是 chooseToUse + type "respondShan"），所以只盯 useCard
+	// 武翊的视为牌来自 chooseButton 的 backup 技能，useCard.skill === "weiz_wuyi_use_backup"
+	{
+		id: "tex_fx_szy_wuyi",
+		char: ["weiz_shizhaoyun"],
+		skill: "weiz_wuyi",
+		point: "useCard",
+		filter: (event) => {
+			if (event.skill !== "weiz_wuyi_use_backup") {
+				return false;
+			}
+			const name = event.card && event.card.name;
+			return name === "sha" || name === "shan";
+		},
+		media: (event) => {
+			const card = event.card || {};
+			if (card.name === "shan") {
+				return "szy_shan";
+			}
+			if (card.nature === "thunder") {
+				return "szy_leisha";
+			}
+			if (card.nature === "fire") {
+				return "szy_huosha";
+			}
+			return "szy_sha";
+		},
+		preload: ["szy_sha", "szy_leisha", "szy_huosha", "szy_shan"],
+	},
+	// 势赵云「武翊」四档（集齐四个基本牌名）：手牌数被调成 4 的那一下（摸牌 / 弃牌）
+	// 与微增强包的 weiz_wuyi_hand4 用同一批事件、同一套条件；发动就播（不做时间去重）；只给本地玩家播
+	{
+		id: "tex_fx_szy_frame_big",
+		char: ["weiz_shizhaoyun"],
+		skill: "weiz_wuyi",
+		role: "global",
+		events: ["loseAfter", "gainAfter", "equipAfter", "addJudgeAfter", "loseAsyncAfter", "addToExpansionAfter"],
+		// 反向判定：武翊四档正在调手牌时（微增强包 weiz_wuyi_hand4 的 content 会占着这个锁），
+		// 调完之后的那一下 gain / lose 就是「发动了」；不能等锁释放后再判（那时别人已经调完、手牌正好 4 张，永远不成立）
+		filter: (event, player) => {
+			if (!_status.weiz_wuyi_hand4_lock) {
+				return false;
+			}
+			const used = player.storage && player.storage.weiz_wuyi;
+			if (!Array.isArray(used) || used.length < 4) {
+				return false;
+			}
+			if (player.countCards("h") !== 4) {
+				return false;
+			}
+			if (event.name === "gain") {
+				return event.player === player;
+			}
+			const evt = event.getl && event.getl(player);
+			return !!(evt && evt.hs && evt.hs.length);
+		},
+		media: "szy_frame_big",
+	},
+	// 势赵云「武翊」四档：杀掉一名角色后，武将框上常驻框粒子
+	{
+		id: "tex_fx_szy_frame_particle",
+		char: ["weiz_shizhaoyun"],
+		skill: "weiz_wuyi",
+		role: "source",
+		point: "dieAfter",
+		filter: (event, player) => {
+			const used = player.storage && player.storage.weiz_wuyi;
+			return Array.isArray(used) && used.length >= 4;
+		},
+		media: "szy_frame_particle",
+	},
+	// 手杀神马超「寂灭」：发动时（<jimie>Begin，早于造成伤害）播大招，等动画播完（≈ 4.83s）再结算
+	{
+		id: "tex_fx_smc_jimie",
+		char: ["mb_shen_machao"],
+		skill: "jimie",
+		point: "Begin",
+		media: "smc_jimie",
+	},
+	// 手杀神马超「霆威」：敌方没选按钮（取消）→ 被横置（target.link(true) 的 link 事件）时播
+	// 目标本来就已横置时 link(true) 会被引擎直接丢弃（根本没有 link 事件）→ 什么都不播（play2 自然也不播）
+	{
+		id: "tex_fx_smc_tingwei",
+		char: [],
+		skill: "tingwei",
+		events: ["linkBegin"],
+		filter: (event) => {
+			const parent = event.getParent && event.getParent("tingwei");
+			if (!parent || !parent.player) {
+				return false;
+			}
+			const p = parent.player;
+			const names = [p.name, p.name1, p.name2];
+			return names.includes("mb_shen_machao");
+		},
+		// 锚到「被横置的那个敌方」（link 事件的 player = 本规则的 player）
+		anchorPlayer: (event, player) => player,
+		// 触发后记下这个目标：之后由 handfx 轮询把「定格单帧」一直挂在他将面上，解链就撤
+		afterFire: (event, player) => setTingweiHold(player),
+		media: "smc_tingwei",
+	},
+	// 手杀神马超「驭雳」②：受到雷电伤害时（damageBegin4 会取消伤害并摸牌）→ 免伤演出
+	{
+		id: "tex_fx_smc_yuli_huixue",
+		char: ["mb_shen_machao"],
+		skill: "yuli",
+		events: ["damageBegin4"],
+		filter: (event) => typeof event.hasNature === "function" && event.hasNature("thunder"),
+		// 锚到神马超自己的将面
+		anchorPlayer: (event, player) => player,
+		media: "smc_huixue",
+	},
+	// 手杀神马超「驭雳」①：他造成的伤害（damageBegin1：改成雷电 / 已是雷电 +1）→ 两条雷杀受击一起播（层级在将面下）
+	{
+		id: "tex_fx_smc_yuli_leisha",
+		char: ["mb_shen_machao"],
+		skill: "yuli",
+		role: "source",
+		// damageEnd：伤害真落实后才播（取消的伤害不会走 End → 免伤了就不播）；比 damageAfter 早，不会拖到阵亡之后
+		events: ["damageEnd"],
+		// 锚到受击者（damage 事件的 player）
+		anchorPlayer: (event) => event.player,
+		media: "smc_leisha1",
+	},
+	// 手杀神姜维「神霈」：发动时（dying 触发、回应滨死）→ 横幅 + 金边
+	{
+		id: "tex_fx_sjw_shenpei",
+		char: ["mb_shen_jiangwei"],
+		skill: "mbshenpei",
+		point: "Begin",
+		media: "sjw_shenpei",
+	},
+	// 手杀神姜维「回天」普通分支（phaseEnd）：全身像 + 金边循环
+	{
+		id: "tex_fx_sjw_huitian",
+		char: ["mb_shen_jiangwei"],
+		skill: "mbhuitian",
+		point: "Begin",
+		filter: (event) => event.triggername !== "roundStart",
+		media: "sjw_huitian",
+	},
+	// 手杀神姜维「回天」死亡分支（每轮开始 roundStart → 你死亡）：5s 死亡演出
+	{
+		id: "tex_fx_sjw_huitian_die",
+		char: ["mb_shen_jiangwei"],
+		skill: "mbhuitian",
+		point: "Begin",
+		filter: (event) => event.triggername === "roundStart",
+		media: "sjw_die",
+	},
+	// 谋关羽「武圣」：出牌阶段开始时选定目标那一刻（sbwusheng 的 content 里 player.logSkill("sbwusheng", target)）
+	// 只有真的选了人才播（取消选择不会走 logSkill）；把牌当【杀】使用/打出（sbwusheng_wusheng）不播
+	{
+		id: "tex_fx_mgy_wusheng",
+		char: ["sb_guanyu"],
+		skill: "sbwusheng",
+		role: "player",
+		events: ["logSkillBegin"],
+		filter: (event) => event.skill === "sbwusheng",
+		media: "mgy_wusheng",
+	},
+	// 势周瑜「炽沄 / 焚涛 / 焰洄」技能名特效：发动时在发动者武将牌正中播（不停顿）
+	// 炽沄：框架自动 log（popup 未关）→ logSkillBegin
+	{
+		id: "tex_fx_szy_chiyun",
+		char: ["pot_zhouyu"],
+		skill: "potchiyun",
+		role: "player",
+		events: ["logSkillBegin"],
+		filter: (event) => event.skill === "potchiyun",
+		anchorPlayer: (event, player) => player,
+		media: (event, player) => szySkillNameMedia(player, "chiyun"),
+		preload: ["szy_chiyun_water", "szy_chiyun_fire"],
+	},
+	// 焰洄：popup: false，只在 content 里 log 一次 → logSkillBegin
+	{
+		id: "tex_fx_szy_yanhui",
+		char: ["pot_zhouyu"],
+		skill: "potyanhui",
+		role: "player",
+		events: ["logSkillBegin"],
+		filter: (event) => event.skill === "potyanhui",
+		anchorPlayer: (event, player) => player,
+		media: (event, player) => szySkillNameMedia(player, "yanhui"),
+		preload: ["szy_yanhui_water", "szy_yanhui_fire"],
+	},
+	// 焚涛：forced 技能，用技能自己的 Begin（logSkillBegin 在「目标弃牌后」还会再 log 一次，会双播）
+	{
+		id: "tex_fx_szy_fentao",
+		char: ["pot_zhouyu"],
+		skill: "potfentao",
+		role: "player",
+		events: ["potfentaoBegin"],
+		anchorPlayer: (event, player) => player,
+		media: (event, player) => szySkillNameMedia(player, "fentao"),
+		preload: ["szy_fentao_water", "szy_fentao_fire"],
+	},
+	// 势魏延「狂骨」发动：三条技能名特效随机出一张——只在忠傲使命成功（狂骨升为二级，storage.potkuanggu 置 1）之后播
+	{
+		id: "tex_fx_wy_kuanggu_fd",
+		char: ["pot_weiyan"],
+		skill: "potkuanggu",
+		role: "player",
+		events: ["logSkillBegin"],
+		filter: (event, player) => event.skill === "potkuanggu" && !!(player && player.storage && player.storage.potkuanggu),
+		anchorPlayer: (event, player) => player,
+		media: () => "wy_kgfd" + (1 + Math.floor(Math.random() * 3)),
+		preload: ["wy_kgfd1", "wy_kgfd2", "wy_kgfd3"],
+	},
+	// 势魏延「忠傲」使命失败：进度条消失（progress.js 自己隐藏），同时在进度条那块位置播「狂骨碎裂」动画
+	// 用 Begin（早于横幅那条 After）：横幅那条会 await 停顿 3 秒，排到 After 里就变成「横幅快没了才碎」
+	{
+		id: "tex_fx_wy_kuanggu_jdt",
+		char: ["pot_weiyan"],
+		skill: "potzhongao_fail",
+		point: "Begin",
+		// 不排队：跟忠傲失败横幅（wy_zhongao_fail，4 秒）同时出来
+		keepPrevious: true,
+		media: "wy_kuanggu_jdt",
+	},
+	// 以后加武将示例（改这里 + 放素材即可）：
+	// { char: ["xxx"], skill: "yyy", point: "After", media: "xxx_fx" },
+	// { char: ["zzz"], skill: "www", point: "phaseZhunbeiBegin", media: "zzz_fx" },
+];
+
+// —— 最近触发记录（排查用）：设置里开「记录最近触发」后才真的记 ——
+function triggerLogText(rule, mediaKey, player) {
+	const now = new Date();
+	const pad = (value) => String(value).padStart(2, "0");
+	const clock = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+	const name = (player && (player.name || player.name1 || player.name2)) || "?";
+	const local = game && game.me === player ? "本地" : "他人";
+	return `${clock}  ${ruleSkillId(rule)}  ${mediaKey || "-"}  ${name}(${local})`;
+}
+
+// ===== 8. 触发规则装配 =====
+export function ruleSkillId(rule) {
+	if (rule.id) {
+		return String(rule.id).replace(/[^a-zA-Z0-9_]/g, "_");
+	}
+	const owner = rule.char && rule.char.length ? rule.char[0] : "any";
+	return `tex_fx_${owner}_${rule.skill}_${rule.point || "After"}`.replace(/[^a-zA-Z0-9_]/g, "_");
+}
+
+// costAfter -> <技能>_costAfter（选项选定后、技能内容结算前）
+// After/End/Begin/Before -> 直接接在技能事件名后面；其他值当作完整引擎事件名
+function ruleTriggerName(rule) {
+	const skill = rule.skill;
+	const point = rule.point || "After";
+	if (point.startsWith("cost")) {
+		const tail = point.slice(4);
+		return `${skill}_cost${["After", "End", "Begin", "Before"].includes(tail) ? tail : ""}`;
+	}
+	if (["After", "End", "Begin", "Before"].includes(point)) {
+		return `${skill}${point}`;
+	}
+	return point;
+}
+
+// 依据 FX_RULES 里的一条配置生成一个全局监听技能（player/global 触发 + 播放 + 停顿）
+export function buildRuleSkill(rule) {
+	const option = rule.option;
+	// once: true —— 整局只触发一次（标记存在角色身上，随对局重建）
+	const onceKey = rule.once ? `tex_fx_once_${ruleSkillId(rule)}` : "";
+	return {
+		// events：直接给引擎事件名数组（多个事件共用一个规则，如武翊四档的 6 个事件）
+		trigger: { [rule.role || "player"]: Array.isArray(rule.events) && rule.events.length ? rule.events : [ruleTriggerName(rule)] },
+		...(rule.firstDo ? { firstDo: true } : {}),
+		forced: true,
+		direct: true,
+		popup: false,
+		silent: true,
+		filter(event, player) {
+			if (onceKey && player.storage && player.storage[onceKey]) {
+				return false;
+			}
+			if (rule.char && rule.char.length) {
+				const names = [player.name, player.name1, player.name2];
+				if (!names.some((name) => typeof name === "string" && rule.char.includes(name))) {
+					return false;
+				}
+			}
+			if (option && option.key) {
+				const result = event.result;
+				if (!result || !result.bool) {
+					return false;
+				}
+				const value = result[option.key];
+				if (!value || !option.map || !option.map[value]) {
+					return false;
+				}
+			}
+			if (typeof rule.filter === "function") {
+				return !!rule.filter(event, player);
+			}
+			return true;
+		},
+		async content(event, trigger, player) {
+			if (onceKey) {
+				player.storage[onceKey] = true;
+			}
+			// refresh：只做刷新、不播素材的规则（如势周瑜雄姿字换色）——不管有没有 media 都先跑一次
+			if (typeof rule.refresh === "function") {
+				rule.refresh(trigger, player);
+			}
+			if (rule.stopBgm) {
+				pushTriggerLog(triggerLogText(rule, "-", player));
+				stopBgmEffect();
+				return;
+			}
+			// media 可以是键名，也可以是 (event, player) => 键名 的动态选择
+			let mediaKey = rule.media;
+			if (option && option.key) {
+				mediaKey = option.map[trigger.result[option.key]];
+			} else if (typeof rule.media === "function") {
+				// 传 trigger（触发事件本身，如 useCard），不是技能自己的 content 事件
+				mediaKey = rule.media(trigger, player);
+			}
+			pushTriggerLog(triggerLogText(rule, mediaKey, player));
+			if (rule.pre) {
+				playEffect(rule.pre);
+				await holdForFx(rule.pre);
+			}
+			if (mediaKey) {
+				// anchorPlayer：锚点角色（"player" 锚点的素材用，如神马超的连环/免伤/雷杀）；返回 null 就按全屏
+				const anchorPlayer = typeof rule.anchorPlayer === "function" ? rule.anchorPlayer(trigger, player) : null;
+				playEffect(mediaKey, player, anchorPlayer, !!rule.keepPrevious);
+				// 规则触发后的附加动作（如霆威：记下被横置的目标，给常驻定格单帧用）
+				if (typeof rule.afterFire === "function") {
+					rule.afterFire(trigger, player);
+				}
+				await holdForFx(mediaKey);
+			}
+		},
+	};
+}

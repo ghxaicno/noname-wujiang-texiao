@@ -1,0 +1,17 @@
+# 游戏素材版权归原权利人所有，不进入公开仓库
+/animation/
+/audio/
+/image/
+
+# 第三方 Spine 运行时与许可文本不进入公开仓库（README 只做说明）
+/libs/
+
+# 发布包只作为 Release 附件
+*.zip
+
+# 本地杂项
+node_modules/
+.env
+*.local
+Thumbs.db
+desktop.ini
