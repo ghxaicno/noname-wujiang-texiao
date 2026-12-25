@@ -255,7 +255,7 @@ export function startHandFxWatcher() {
 		} catch (error) {
 			fxWarn("手牌区特效刷新失败：", error);
 		}
-	}, 500);
+	}, 2000);
 	try {
 		handTick();
 	} catch (error) {
@@ -264,6 +264,15 @@ export function startHandFxWatcher() {
 }
 
 // 雄姿选完选项（形态已写进 storage）后立刻刷一次，不等 500ms 轮询
+// 事件驱动：规则触发时由外部立即刷一次（2s 的 setInterval 只作兜底）
+export function refreshHandFxNow() {
+	try {
+		handTick();
+	} catch (error) {
+		fxWarn("手牌区特效刷新失败：", error);
+	}
+}
+
 export function refreshXiongziArt() {
 	try {
 		handTick();

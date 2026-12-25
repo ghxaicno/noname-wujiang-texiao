@@ -9,7 +9,7 @@ const HALO_SKILL = "mbjuejin";
 const HALO_ICON_URL = `${FX_IMAGE}halo/halo_10021.png`;
 // 手上没有独立贴图，照 0011 截图里的文字
 const HALO_TEXT = "【向死存魏】\n当【酒】、【桃】、【闪】进入弃牌堆时，将之移出游戏。";
-const TICK_MS = 500;
+const TICK_MS = 2000;
 
 // 测试台里的伪素材键（跟 prog_* 一样只存调参，实际画在这里）
 const HALO_KEY = "halo_cm";
@@ -200,6 +200,15 @@ export function hideHaloPreview() {
 	haloPreviewOn = false;
 	removeNode(PREVIEW_KEY);
 	haloTick();
+}
+
+// 事件驱动：规则触发 / 阶段变化时由外部立即刷一次（2s 的 setInterval 只作兜底）
+export function refreshHaloNow() {
+	try {
+		haloTick();
+	} catch (error) {
+		fxWarn("向死存魏光环刷新失败：", error);
+	}
 }
 
 export function startHaloWatcher() {

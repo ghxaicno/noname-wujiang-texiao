@@ -3,8 +3,10 @@ import { game, _status } from "../../../noname.js";
 import { FX_WEIYAN_LOSE, FX_WEIYAN_AWAKEN, FX_WEIYAN_SKIN, FX_TSJ_SKIN_ANIM } from "./data.js";
 import { stopBgmEffect } from "./audio.js";
 import { playEffect, holdForFx } from "./media.js";
-import { setTingweiHold, refreshXiongziArt } from "./handfx.js";
-import { pushTriggerLog } from "./settings.js";
+import { setTingweiHold, refreshXiongziArt, refreshHandFxNow } from "./handfx.js";
+import { refreshHaloNow } from "./halo.js";
+import { pushTriggerLog, fxPerfOn, fxNativePerfOn, fxCanvasClipOn } from "./settings.js";
+import { fxFrameStats } from "./spine.js";
 
 // 势周瑜技能名特效选色：火形态（雄姿选选项一 → storage …2）= 红，水形态（选选项二 → …1）= 蓝；
 // 两个都没置（还没发动雄姿）= null → 不播
@@ -359,7 +361,7 @@ function triggerLogText(rule, mediaKey, player) {
 	const clock = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
 	const name = (player && (player.name || player.name1 || player.name2)) || "?";
 	const local = game && game.me === player ? "本地" : "他人";
-	return `${clock}  ${ruleSkillId(rule)}  ${mediaKey || "-"}  ${name}(${local})`;
+	return `${clock}  ${ruleSkillId(rule)}  ${mediaKey || "-"}  ${name}(${local})  ｜ 优化${fxPerfOn() ? "开" : "关"}/原生${fxNativePerfOn() ? "开" : "关"}/精准${fxCanvasClipOn() ? "开" : "关"} ｜ 锚点 ${fxFrameStats.anchor || "-"}`;
 }
 
 // ===== 8. 触发规则装配 =====
@@ -432,6 +434,9 @@ export function buildRuleSkill(rule) {
 			if (typeof rule.refresh === "function") {
 				rule.refresh(trigger, player);
 			}
+			// 事件驱动：任意规则触发时顺手把光环 / 手牌区特效刷一次（省掉 2s 轮询的延迟）
+			refreshHaloNow();
+			refreshHandFxNow();
 			if (rule.stopBgm) {
 				pushTriggerLog(triggerLogText(rule, "-", player));
 				stopBgmEffect();

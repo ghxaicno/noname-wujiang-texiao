@@ -1,17 +1,48 @@
 // 武将特效 · Spine 播放器（WebGL 画布×2：主画布 + 低层级画布 / 骨骼缓存 / 每帧渲染 / 层级 / 锚点 / 补间 / 资源回收）
 import { lib, ui, game, _status } from "../../../noname.js";
 import { FX_ANIM, FX_IMAGE, FX_MEDIA, FX_RUNTIME, fxLayerOf } from "./data.js";
-import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale } from "./settings.js";
+import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale, fxPerfOn, fxNativePerfOn, fxCanvasClipOn, fxAutoRatioMs, fxSharedAdd, fxSharedRemove } from "./settings.js";
 import { progressBarBox, progressBarZ } from "./progress.js";
 import { startBgm, resolveAudioSrc } from "./audio.js";
 
 // 颜色通道一旦变成 NaN，GPU 会丢掉整片三角形（表现为完全看不到动画）
+// 性能优化开关（默认关）：每帧 render() 开头读一次，关着就走原来的写法
+let perfMode = false;
+// 原生性能：测试台面板开着时不跳静帧（实时调参需要每帧重画）
+let fxPanelOpenFlag = false;
+export function fxSetPanelOpen(open) {
+	fxPanelOpenFlag = !!open;
+}
+// 每帧耗时统计（滚动平均 / 峰值 / 帧数）：诊断里显示
+export const fxFrameStats = { last: 0, avg: 0, max: 0, frames: 0, firstFrameMs: 0, verts: 0, layers: 0, anchor: "" };
+// 本帧发出的顶点数（batcher.draw 里累加）
+let frameVertCount = 0;
+// 原生性能：颜色兜底扫描的帧计数（每 30 帧扫一次）
+let colorFixFrame = 0;
+
 function texFixColor(color) {
 	if (!color) {
 		return false;
 	}
+	if (fxNativePerfOn() && colorFixFrame % 30 !== 0) {
+		return false;
+	}
 	let fixed = false;
-	for (const key of ["r", "g", "b"]) {
+	if (perfMode) {
+		if (!Number.isFinite(color.r)) {
+			color.r = 1;
+			fixed = true;
+		}
+		if (!Number.isFinite(color.g)) {
+			color.g = 1;
+			fixed = true;
+		}
+		if (!Number.isFinite(color.b)) {
+			color.b = 1;
+			fixed = true;
+		}
+	}
+	if (!perfMode) for (const key of ["r", "g", "b"]) {
 		if (!Number.isFinite(color[key])) {
 			color[key] = 1;
 			fixed = true;
@@ -57,7 +88,46 @@ function loadRuntime() {
 
 // 补间：fadeTo / moveTo / scaleTo / rotateTo
 // spec 可以是一个段或段数组（按顺序执行）；每段 { to|x|y, time: 毫秒 默认 500, delay: 毫秒 默认 0 }
-function fxTweenValue(spec, from, pick, elapsed) {
+function fxTweenValue(spec, from, key, elapsed) {
+	if (perfMode) {
+		return fxTweenFast(spec, from, key, elapsed);
+	}
+	return fxTweenSlow(spec, from, (seg) => seg[key], elapsed);
+}
+// 性能优化开启时的补间求值：不建数组、不建闭包
+function fxTweenFast(spec, from, key, elapsed) {
+	if (!spec || typeof spec !== "object") {
+		return from;
+	}
+	const isList = Array.isArray(spec);
+	const total = isList ? spec.length : 1;
+	let value = from;
+	let cursor = 0;
+	for (let index = 0; index < total; index++) {
+		const seg = isList ? spec[index] : spec;
+		if (!seg || typeof seg !== "object") {
+			continue;
+		}
+		const delay = Math.max(Number(seg.delay) || 0, 0);
+		const time = Number(seg.time) > 0 ? Number(seg.time) : 500;
+		const target = seg[key];
+		if (typeof target !== "number" || !Number.isFinite(target)) {
+			continue;
+		}
+		const startAt = cursor + delay;
+		if (elapsed <= startAt) {
+			break;
+		}
+		const progress = Math.min((elapsed - startAt) / time, 1);
+		value = value + (target - value) * progress;
+		cursor = startAt + time;
+		if (progress < 1) {
+			break;
+		}
+	}
+	return value;
+}
+function fxTweenSlow(spec, from, pick, elapsed) {
 	const list = Array.isArray(spec) ? spec : spec && typeof spec === "object" ? [spec] : [];
 	let value = from;
 	let cursor = 0;
@@ -85,6 +155,42 @@ function fxTweenValue(spec, from, pick, elapsed) {
 	return value;
 }
 
+// 原生性能：自适应分辨率（每帧 ms 偏高 → 自动降一档；连续平稳再慢慢升回来）
+const AUTO_RATIO_CAPS = [1.5, 1.25, 1.0, 0.85];
+let autoRatioCap = 0;
+let autoPerfAt = 0;
+let autoPerfFast = 0;
+function autoPerfTune() {
+	const now = Date.now();
+	if (now - autoPerfAt < 1500) {
+		return;
+	}
+	autoPerfAt = now;
+	const avg = fxFrameStats.avg;
+	if (avg > fxAutoRatioMs()) {
+		autoPerfFast = 0;
+		if (autoRatioCap === 0) {
+			autoRatioCap = AUTO_RATIO_CAPS[0];
+		} else {
+			const index = AUTO_RATIO_CAPS.indexOf(autoRatioCap);
+			if (index >= 0 && index < AUTO_RATIO_CAPS.length - 1) {
+				autoRatioCap = AUTO_RATIO_CAPS[index + 1];
+			}
+		}
+	} else if (avg < fxAutoRatioMs() * 0.4) {
+		autoPerfFast++;
+		if (autoPerfFast >= 4) {
+			autoPerfFast = 0;
+			if (autoRatioCap !== 0) {
+				const index = AUTO_RATIO_CAPS.indexOf(autoRatioCap);
+				autoRatioCap = index <= 0 ? 0 : AUTO_RATIO_CAPS[index - 1];
+			}
+		}
+	} else {
+		autoPerfFast = 0;
+	}
+}
+
 export class SpinePlayer {
 	constructor() {
 		this.canvas = null;
@@ -99,6 +205,15 @@ export class SpinePlayer {
 		this.queue = [];
 		// 每个骨骼目录用到的贴图 key（闲置释放时精确回收）与最近使用时间
 		this.basePages = new Map();
+		this.boundsWanted = false;
+		this.sizeObserver = null;
+		this.viewW = 0;
+		this.viewH = 0;
+		this.tickFn = null;
+		// 精准画布：画布元素裁剪框（CSS 视口坐标）与上次应用的样式 key
+		this.crop = null;
+		this._cropStyleKey = "";
+		this._barCache = null;
 		this.lastUsed = new Map();
 		this.nodes = [];
 		this.requestId = undefined;
@@ -128,11 +243,59 @@ export class SpinePlayer {
 		const host = this.canvasHost();
 		host.insertBefore(canvas, host.firstChild);
 		this.canvas = canvas;
+		// 性能优化：用 ResizeObserver 缓存画布尺寸（省掉每帧的 clientWidth / clientHeight 读取）
+		if (typeof ResizeObserver === "function") {
+			this.sizeObserver = new ResizeObserver((entries) => {
+				for (const entry of entries) {
+					const box = entry.contentRect;
+					this.viewW = box.width;
+					this.viewH = box.height;
+				}
+			});
+			this.sizeObserver.observe(canvas);
+		}
 		return canvas;
 	}
 
 	// 锚点元素：每次现取（DOM 随换局/重开变化，不永久缓存引用）
+		// 原生性能：元素矩形 TTL 缓存（150ms）
+	elementRectCached(el) {
+		if (!el || !el.getBoundingClientRect) {
+			return null;
+		}
+		const now = Date.now();
+		const cache = this._rectCache || (this._rectCache = new Map());
+		if (cache.size > 48) {
+			cache.clear();
+		}
+		const hit = cache.get(el);
+		if (hit && now - hit.at < 150) {
+			return hit.rect;
+		}
+		const rect = el.getBoundingClientRect();
+		cache.set(el, { at: now, rect });
+		return rect;
+	}
+	// 原生性能：锚点元素 TTL 缓存（对局里 DOM 每帧都在变，现取元素 / 量布局会强制回流）
 	anchorElement(kind, node) {
+		if (!isBrowser) {
+			return null;
+		}
+		if (fxNativePerfOn()) {
+			const key = kind + "|" + ((node && node.key) || "") + "|" + (node && node.anchorPlayer ? node.anchorPlayer.playerid || "" : "");
+			const now = Date.now();
+			const cache = this._anchorElCache || (this._anchorElCache = new Map());
+			const hit = cache.get(key);
+			if (hit && now - hit.at < 150) {
+				return hit.el;
+			}
+			const el = this.anchorElementRaw(kind, node);
+			cache.set(key, { at: now, el });
+			return el;
+		}
+		return this.anchorElementRaw(kind, node);
+	}
+	anchorElementRaw(kind, node) {
 		if (!isBrowser) {
 			return null;
 		}
@@ -181,7 +344,19 @@ export class SpinePlayer {
 			// 进度条那块位置（跟 src/progress.js 的 anchorOf 同一套算法）：本地玩家将面旁 / 让位空档。
 			// 进度条自己用布局坐标画，而这边 rect 要的是视觉坐标（getBoundingClientRect），乘上 documentZoom。
 			// mediaKey：没有真实进度条时（测试台预览）用它找对应那条进度条的预览位置
-			const box = progressBarBox(node && node.key);
+			let box;
+			if (perfMode) {
+				const cacheKey = (node && node.key) || "";
+				const cache = this._barCache || (this._barCache = {});
+				if (cache[cacheKey] !== undefined) {
+					box = cache[cacheKey];
+				} else {
+					box = progressBarBox(node && node.key);
+					cache[cacheKey] = box;
+				}
+			} else {
+				box = progressBarBox(node && node.key);
+			}
 			if (!box) {
 				return null;
 			}
@@ -250,6 +425,10 @@ export class SpinePlayer {
 			this.createCanvas();
 		}
 		const options = { alpha: true, premultipliedAlpha: false };
+		// 原生性能：关掉 MSAA（贴图 alpha 边缘为主，几何锯齿基本看不出）
+		if (fxNativePerfOn()) {
+			options.antialias = false;
+		}
 		let gl = null;
 		try {
 			gl = this.canvas.getContext("webgl2", options);
@@ -280,7 +459,10 @@ export class SpinePlayer {
 		const sceneRawDraw = this.scene.batcher.draw.bind(this.scene.batcher);
 		this.scene.batcher.draw = (...args) => {
 			const vertices = args[1];
-			if (vertices && vertices.length >= 12) {
+			if (vertices) {
+				frameVertCount += vertices.length / 12;
+			}
+			if ((!perfMode || this.boundsWanted) && vertices && vertices.length >= 12) {
 				const draw = this.drawBounds || (this.drawBounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity, sumX: 0, sumY: 0, count: 0 });
 				for (let index = 0; index + 11 < vertices.length; index += 12) {
 					const vx = vertices[index];
@@ -432,8 +614,17 @@ export class SpinePlayer {
 	warmupKey(conf) {
 		try {
 			const skeleton = this.prepare(conf);
+			if (fxPerfOn()) {
+				this.warmAudio(conf);
+			}
 			if (skeleton) {
 				this.measureFraming(conf, skeleton);
+				// 原生性能：镜像那份取景框也趁预加载量好（起播时不用当场采样）
+				if (fxPerfOn()) {
+					skeleton.flipX = !skeleton.flipX;
+					this.measureFraming(conf, skeleton);
+					skeleton.flipX = !skeleton.flipX;
+				}
 			}
 		} catch (error) {
 			fxWarn("预热取景框失败：", error);
@@ -711,6 +902,9 @@ export class SpinePlayer {
 		scene.skeletonRenderer.disableMask = conf.disableMask !== false;
 		scene.skeletonRenderer.hideSlots = conf.hideSlots || undefined;
 		this.drawBounds = null;
+		const keepWanted = this.boundsWanted;
+		this.boundsWanted = true;
+		// 采样帧数必须固定 12：采样少了可能漏掉动画中途的峰值（宽得多的那一帧）→ 取景框量小 → 放大后盖满屏
 		const samples = 12;
 		for (let index = 0; index <= samples; index++) {
 			skeleton.state.setAnimation(0, action, false);
@@ -723,6 +917,7 @@ export class SpinePlayer {
 			scene.end();
 		}
 		const measured = this.drawBounds;
+		this.boundsWanted = keepWanted;
 		this.drawBounds = null;
 		if (this.canvas) {
 			this.canvas.style.visibility = previousVisibility || "hidden";
@@ -797,6 +992,7 @@ export class SpinePlayer {
 	}
 
 	start(conf, mediaKey, anchorPlayer) {
+		this._firstFrameAt = typeof performance !== "undefined" && performance.now ? performance.now() : 0;
 		const spine = this.runtime;
 		const skeleton = this.prepare(conf);
 		if (!skeleton) {
@@ -849,11 +1045,43 @@ export class SpinePlayer {
 		}
 		if (this.requestId === undefined) {
 			this.frameTime = undefined;
-			this.requestId = requestAnimationFrame((time) => this.render(time));
+			if (fxPerfOn()) {
+				this.requestId = -1;
+				fxSharedAdd(this.tickFn || (this.tickFn = (time) => this.render(time)));
+			} else {
+				this.requestId = requestAnimationFrame((time) => this.render(time));
+			}
 		}
 	}
 
 	// 播放一条音效（自建 Audio，便于随动画一起暂停）
+	// 原生性能：音效 Audio 复用池（避免每次触发都新建 / 重新解码）
+	audioFromPool(src) {
+		this.sfxPool = this.sfxPool || new Map();
+		let audio = this.sfxPool.get(src);
+		if (!audio) {
+			audio = new Audio(src);
+			audio.preload = "auto";
+			this.sfxPool.set(src, audio);
+		}
+		try {
+			audio.currentTime = 0;
+		} catch (error) {}
+		return audio;
+	}
+	// 原生性能：预热音效（预加载时提前把 Audio 建好，首次播放不卡）
+	warmAudio(conf) {
+		if (!conf || !conf.audio) {
+			return;
+		}
+		const list = Array.isArray(conf.audio) ? conf.audio : [conf.audio];
+		for (const item of list) {
+			const src = resolveAudioSrc(item);
+			if (src && !(this.sfxPool && this.sfxPool.has(src))) {
+				this.audioFromPool(src);
+			}
+		}
+	}
 	playSfx(audioConf, mediaKey) {
 		try {
 			const list = Array.isArray(audioConf) ? audioConf.filter(Boolean) : [audioConf];
@@ -865,7 +1093,7 @@ export class SpinePlayer {
 			if (!src) {
 				return;
 			}
-			const audio = new Audio(src);
+			const audio = fxPerfOn() ? this.audioFromPool(src) : new Audio(src);
 			const volume = Number(lib.config.volumn_audio);
 			audio.volume = Math.max(0, Math.min(1, ((Number.isFinite(volume) ? volume : 8) / 8) * fxSfxScale()));
 			this.sfxAudios = this.sfxAudios || [];
@@ -917,9 +1145,13 @@ export class SpinePlayer {
 		for (const id of this.timers || []) {
 			clearTimeout(id);
 		}
+		if (this.tickFn) {
+			fxSharedRemove(this.tickFn);
+		}
 		this.timers = [];
 		this.stopSfx();
 		this.nodes = [];
+		this.crop = null;
 		if (this.canvas) {
 			this.canvas.style.visibility = "hidden";
 		}
@@ -969,7 +1201,84 @@ export class SpinePlayer {
 		}, 80);
 	}
 
+	// 性能优化：原地压掉已经播完的层（不新建数组）
+	pruneNodesFast() {
+		const nodes = this.nodes;
+		let keep = 0;
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i];
+			if (node.skeleton && !node.skeleton.fxDone) {
+				nodes[keep++] = node;
+			}
+		}
+		nodes.length = keep;
+	}
+	// 性能优化：按层缓存 findAnimation 的结果（skeleton.data 不会变）
+	findAnimCached(node, prop, name) {
+		const cache = node[prop];
+		if (cache && cache.name === name) {
+			return cache.anim;
+		}
+		const anim = name ? node.skeleton.data.findAnimation(name) : null;
+		node[prop] = { name, anim };
+		return anim;
+	}
+	// 性能优化：用数组逐项比较代替 map().join(",")（没变就返回旧签名，引用相等）
+	layerSigFast() {
+		const nodes = this.nodes;
+		const prev = this._layerKeys;
+		if (prev && prev.length === nodes.length) {
+			let same = true;
+			for (let i = 0; i < prev.length; i++) {
+				if (prev[i] !== (nodes[i].key || "")) {
+					same = false;
+					break;
+				}
+			}
+			if (same) {
+				return this._layerSig;
+			}
+		}
+		this._layerKeys = nodes.map((node) => node.key || "");
+		this._layerSig = this._layerKeys.join("|");
+		return this._layerSig;
+	}
+	// 原生性能：所有层都静止（定格 / 静态骨架 / 非循环播完）且没有补间 → 这一帧可以只走计时、不重绘
+	allNodesStill() {
+		for (const node of this.nodes) {
+			if (!node.drawn || !node.fxFrame) {
+				return false;
+			}
+			if (node.conf.pingpong || node.conf.loop) {
+				return false;
+			}
+			if (node.conf.fadeTo || node.conf.moveTo || node.conf.scaleTo || node.conf.rotateTo) {
+				return false;
+			}
+			const holdMs = typeof node.conf.holdAt === "number" && node.conf.holdAt > 0 ? node.conf.holdAt * 1000 : 0;
+			if (holdMs > 0 && node.elapsed >= holdMs) {
+				continue;
+			}
+			const skeleton = node.skeleton;
+			const cur = skeleton && skeleton.state ? skeleton.state.getCurrent(0) : null;
+			const anim = cur && cur.animation;
+			const dur = anim && anim.duration ? anim.duration : 0;
+			const playSpeed = typeof node.conf.speed === "number" && node.conf.speed > 0 ? node.conf.speed : 1;
+			if (dur > 0 && node.elapsed < (dur * 1000) / playSpeed) {
+				return false;
+			}
+		}
+		return true;
+	}
 	render(time) {
+		perfMode = fxPerfOn();
+		frameVertCount = 0;
+		colorFixFrame++;
+		const startedAt = typeof performance !== "undefined" && performance.now ? performance.now() : 0;
+		const frameOpacityScale = fxOpacityScale();
+		if (perfMode) {
+			this._barCache = null;
+		}
 		const spine = this.runtime;
 		const gl = this.gl;
 		if (!spine || !gl || !this.canvas) {
@@ -979,12 +1288,33 @@ export class SpinePlayer {
 		// 渲染分辨率：可选上限（4K 屏按 dpr=2 渲染填充率很高，限制一下帧率明显提升）
 		const deviceRatio = Math.max(window.devicePixelRatio || 1, 1);
 		const ratioCap = fxPixelRatioCap();
-		const ratio = ratioCap > 0 ? Math.min(deviceRatio, ratioCap) : deviceRatio;
+		const cap = fxNativePerfOn() && autoRatioCap > 0 && (ratioCap === 0 || autoRatioCap < ratioCap) ? autoRatioCap : ratioCap;
+		const ratio = cap > 0 ? Math.min(deviceRatio, cap) : deviceRatio;
 		// 宿主节点尺寸取不到时用窗口尺寸兜底，避免画布变成 1x1 像素
-		const viewWidth = this.canvas.clientWidth || window.innerWidth || document.documentElement.clientWidth || 0;
-		const viewHeight = this.canvas.clientHeight || window.innerHeight || document.documentElement.clientHeight || 0;
+		// 精准画布：把画布元素本身缩到锚点层实际用到的那块（上一帧算出的 union），连合成面积一起省
+		if (fxCanvasClipOn() || this._cropStyleKey) {
+			const crop = fxCanvasClipOn() ? this.crop || null : null;
+			const cropKey = crop ? crop.left + "," + crop.top + "," + crop.w + "," + crop.h : "";
+			if (cropKey !== this._cropStyleKey) {
+				this._cropStyleKey = cropKey;
+				if (crop) {
+					this.canvas.style.left = crop.left + "px";
+					this.canvas.style.top = crop.top + "px";
+					this.canvas.style.width = crop.w + "px";
+					this.canvas.style.height = crop.h + "px";
+				} else {
+					this.canvas.style.left = "0";
+					this.canvas.style.top = "0";
+					this.canvas.style.width = "100%";
+					this.canvas.style.height = "100%";
+				}
+			}
+		}
+		const viewWidth = fxCanvasClipOn() && this.crop ? this.crop.w : perfMode && this.sizeObserver && this.viewW > 0 ? this.viewW : this.canvas.clientWidth || window.innerWidth || document.documentElement.clientWidth || 0;
+		const viewHeight = fxCanvasClipOn() && this.crop ? this.crop.h : perfMode && this.sizeObserver && this.viewH > 0 ? this.viewH : this.canvas.clientHeight || window.innerHeight || document.documentElement.clientHeight || 0;
 		const width = Math.max(Math.round(viewWidth * ratio), 1);
 		const height = Math.max(Math.round(viewHeight * ratio), 1);
+		const sizeChanged = this.canvas.width !== width || this.canvas.height !== height;
 		if (this.canvas.width !== width) {
 			this.canvas.width = width;
 		}
@@ -1009,12 +1339,35 @@ export class SpinePlayer {
 		// 倒回去会让 node.elapsed 变小 → 动画退回去又重放一遍，所以两头都要夹
 		const delta = this.frameTime === undefined ? 0 : Math.max(0, Math.min(time - this.frameTime, 100));
 		this.frameTime = time;
-		this.nodes = this.nodes.filter((node) => node.skeleton && !node.skeleton.fxDone);
+		if (perfMode) {
+			this.pruneNodesFast();
+		} else {
+			this.nodes = this.nodes.filter((node) => node.skeleton && !node.skeleton.fxDone);
+		}
 		// 在播的层变了（比如龙鳞撤了）→ 重新算画布层级
-		const layerSig = this.nodes.map((node) => node.key || "").join(",");
+		const layerSig = perfMode ? this.layerSigFast() : this.nodes.map((node) => node.key || "").join(",");
 		if (layerSig !== this._layerSig) {
 			this._layerSig = layerSig;
 			this.refreshCanvasLayer();
+		}
+		if (perfMode && !sizeChanged && !fxPanelOpenFlag && this.allNodesStill()) {
+			// 全都静止：只推进计时（stopAt / 自动收场），不清屏也不重画
+			for (const node of this.nodes) {
+				node.elapsed = (node.elapsed || 0) + delta;
+				if (typeof node.conf.stopAt === "number" && node.conf.stopAt > 0 && node.elapsed >= node.conf.stopAt) {
+					node.skeleton.fxDone = true;
+				}
+			}
+			this.pruneNodesFast();
+			if (!this.nodes.length) {
+				this.drainQueue();
+			}
+			if (this.nodes.length) {
+				fxSharedAdd(this.tickFn || (this.tickFn = (time) => this.render(time)));
+			} else {
+				this.stop();
+			}
+			return;
 		}
 		gl.viewport(0, 0, width, height);
 		gl.clearColor(0, 0, 0, 0);
@@ -1028,7 +1381,18 @@ export class SpinePlayer {
 			this.glEnabledBlend = true;
 		}
 		// 按层级排序绘制：叠加层（order 1）画在主体之后，不受加载先后影响
-		const renderNodes = this.nodes.slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+		const renderNodes = perfMode ? this.nodes.sort((a, b) => (a.order || 0) - (b.order || 0)) : this.nodes.slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+		let frameCanvasRect = null;
+		let frameSelfRect = null;
+		let frameRects = null;
+		// 精准画布：本帧所有层的 scissor 并集（没有就整屏）
+		let clipFull = !fxCanvasClipOn();
+		let clipBox = null;
+		if (perfMode && viewWidth > 0 && viewHeight > 0) {
+			const cssLeft = this.crop ? this.crop.left : 0;
+			const cssTop = this.crop ? this.crop.top : 0;
+			frameCanvasRect = { left: cssLeft, top: cssTop, right: cssLeft + viewWidth, bottom: cssTop + viewHeight, width: viewWidth, height: viewHeight };
+		}
 		for (const node of renderNodes) {
 			const skeleton = node.skeleton;
 			const bounds = skeleton.bounds;
@@ -1051,7 +1415,7 @@ export class SpinePlayer {
 			// pingpong：正放 → 倒放 → 正放……（自己按三角波设 trackTime；
 			// 不走 state.update，所以不会因「播完」而被 mix=0 + setup pose 打回原形）
 			const pingEntry = node.conf.pingpong ? skeleton.state.getCurrent(0) : null;
-			const pingAnim = pingEntry ? skeleton.data.findAnimation(node.conf.action || skeleton.defaultAction) : null;
+			const pingAnim = pingEntry ? (perfMode ? this.findAnimCached(node, "_ping", node.conf.action || skeleton.defaultAction) : skeleton.data.findAnimation(node.conf.action || skeleton.defaultAction)) : null;
 			const pingSpan = pingAnim && pingAnim.duration > 0 ? pingAnim.duration * 2000 : 0;
 			if (pingEntry && pingSpan > 0) {
 				const phase = node.elapsed % pingSpan;
@@ -1068,8 +1432,11 @@ export class SpinePlayer {
 			// 动画时长为 0 的静态骨架（如势周瑜雄姿字）采样不出取景框 → 用骨架自身 bounds，
 			// 不能拿全局 this.drawBounds 兜底：它所有骨架共用、跟帧累积，别的特效一播就把取景框撑成整屏，这一层会缩到看不见
 			const framingUse = framingFlip || framing;
-			const framingAnim = framingKey ? skeleton.data.findAnimation(framingKey) : null;
+			const framingAnim = framingKey ? (perfMode ? this.findAnimCached(node, "_framing", framingKey) : skeleton.data.findAnimation(framingKey)) : null;
 			const staticSkeleton = !(framingAnim && framingAnim.duration > 0) && !!size && size.x > 1 && size.y > 1;
+			if (!framingUse && !staticSkeleton) {
+				this.boundsWanted = true;
+			}
 			const draw = framingUse || (staticSkeleton ? null : this.drawBounds);
 			const drawWidth = draw ? draw.maxX - draw.minX : 0;
 			const drawHeight = draw ? draw.maxY - draw.minY : 0;
@@ -1095,7 +1462,7 @@ export class SpinePlayer {
 			// 本版运行时用 skeleton.opacity 参与 alpha 计算，默认 undefined 会让 alpha 变 NaN
 			// fadeTo：透明度从 conf.opacity（默认 1）补间到目标
 			// 全局不透明度（设置项）统一乘在素材自己的 opacity / fadeTo 之上
-			skeleton.opacity = fxTweenValue(node.conf.fadeTo, typeof node.conf.opacity === "number" ? node.conf.opacity : 1, (seg) => seg.to, node.elapsed) * fxOpacityScale();
+			skeleton.opacity = fxTweenValue(node.conf.fadeTo, typeof node.conf.opacity === "number" ? node.conf.opacity : 1, "to", node.elapsed) * frameOpacityScale;
 			texFixColor(skeleton.color);
 			for (const slot of skeleton.slots) {
 				texFixColor(slot.color);
@@ -1124,8 +1491,8 @@ export class SpinePlayer {
 			const offsetXValue = node.key ? effectiveOffset(node.key, "x") : Number(node.conf.offsetX) || 0;
 			const offsetYValue = node.key ? effectiveOffset(node.key, "y") : Number(node.conf.offsetY) || 0;
 			// moveTo：偏移从当前值补间到目标（单位同 offsetX / offsetY）
-			let moveX = fxTweenValue(node.conf.moveTo, offsetXValue, (seg) => seg.x, node.elapsed);
-			let moveY = fxTweenValue(node.conf.moveTo, offsetYValue, (seg) => seg.y, node.elapsed);
+			let moveX = fxTweenValue(node.conf.moveTo, offsetXValue, "x", node.elapsed);
+			let moveY = fxTweenValue(node.conf.moveTo, offsetYValue, "y", node.elapsed);
 			centerX -= frameSize.x * moveX;
 			centerY -= frameSize.y * moveY;
 			if (donorFrame) {
@@ -1156,9 +1523,9 @@ export class SpinePlayer {
 				}
 			}
 			// scaleTo：尺寸从当前值补间到目标
-			userScale = Math.max(fxTweenValue(node.conf.scaleTo, userScale, (seg) => seg.to, node.elapsed), 0.0001);
+			userScale = Math.max(fxTweenValue(node.conf.scaleTo, userScale, "to", node.elapsed), 0.0001);
 			// 角度（度）：angle 是基准，rotateTo 从它补间到目标
-			const angleDeg = fxTweenValue(node.conf.rotateTo, Number(node.conf.angle) || 0, (seg) => seg.to, node.elapsed);
+			const angleDeg = fxTweenValue(node.conf.rotateTo, Number(node.conf.angle) || 0, "to", node.elapsed);
 			scene.camera.setViewport(width, height);
 			// 有比例微调时同样要按 aspect 反算相机（不然非锚点素材一调比例也会偏）
 			scene.camera.position.set(aspectX * centerX, aspectY * centerY, 0);
@@ -1169,31 +1536,52 @@ export class SpinePlayer {
 			if (isStretch) {
 				// 拉伸自适应：X/Y 分别铺满视口（允许变形），投影矩阵在 begin() 后再改
 				scene.camera.zoom = 1;
-				scene.camera.update();
+				if (!perfMode) scene.camera.update();
 			} else if (node.conf.fit === "width") {
 				// 按宽度铺满：画面宽度 = 视口宽 × scale，等比、不裁切（适合横幅类素材）
 				scene.camera.zoom = frameSize.x / (Math.max(width, 1) * userScale);
-				scene.camera.update();
+				if (!perfMode) scene.camera.update();
 			} else {
 				const widthRatio = frameSize.x / Math.max(width, 1);
 				const heightRatio = frameSize.y / Math.max(height, 1);
 				// contain：完整显示（可能有黑边）；cover（默认）：等比铺满并裁切
 				const fitZoom = node.conf.fit === "contain" ? Math.max(widthRatio, heightRatio) : Math.min(widthRatio, heightRatio);
 				scene.camera.zoom = fitZoom / userScale;
-				scene.camera.update();
+				if (!perfMode) scene.camera.update();
 			}
 			let anchorBoxW = 0;
 			let anchorBoxH = 0;
+			let scissorBox = null;
 			// anchor：贴到 UI 元素上（"self" 武将框 / "hand" 手牌区）——每帧现测元素矩形，用 rect 比例换算
 			// （涵盖 CSS zoom / DPR 上限；DOM y 向下、WebGL y 向上）
 			// "player"：本次播放指定的角色（规则里的 anchorPlayer）；没指定到人（测试台预览等）→ 当全屏处理
 			const anchorKind = node.conf.anchor;
 			// 「player（指定角色）/ progressBar（进度条那块）」量不到时（测试台预览、/ 本地不是对应武将）→ 退回全屏，不再直接不画
-			const anchorDeferred = (anchorKind === "player" || anchorKind === "progressBar") && !this.anchorElement(anchorKind, node);
+			const anchorElDone = anchorKind && anchorKind !== "screen" ? this.anchorElement(anchorKind, node) : null;
+			const anchorDeferred = (anchorKind === "player" || anchorKind === "progressBar") && !anchorElDone;
+			if (anchorKind && anchorKind !== "screen" && (perfMode || fxNativePerfOn())) {
+				fxFrameStats.anchor = (anchorDeferred ? "缺" : "有") + ":" + (node.key || "") + ":" + anchorKind + (node.anchorPlayer ? "" : "(无角色)");
+			}
 			if (anchorKind && anchorKind !== "screen" && !anchorDeferred) {
-				const anchorEl = this.anchorElement(anchorKind, node);
-				const rect = anchorEl && anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : null;
-				const canvasRect = this.canvas.getBoundingClientRect ? this.canvas.getBoundingClientRect() : null;
+				const anchorEl = anchorElDone;
+				let rect = fxNativePerfOn() && anchorEl ? this.elementRectCached(anchorEl) : null;
+				if (perfMode && anchorEl && !rect) {
+					if (!frameRects) {
+						frameRects = new Map();
+					}
+					if (frameRects.has(anchorEl)) {
+						rect = frameRects.get(anchorEl);
+					} else {
+						rect = anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : null;
+						frameRects.set(anchorEl, rect);
+					}
+				} else {
+					if (!rect) { rect = anchorEl && anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : null; }
+				}
+				const canvasRect = frameCanvasRect || (this.canvas.getBoundingClientRect ? this.canvas.getBoundingClientRect() : null);
+				if (perfMode) {
+					frameCanvasRect = canvasRect;
+				}
 				const measurable = !!(rect && canvasRect && rect.width >= 4 && rect.height >= 4 && canvasRect.width > 0 && canvasRect.height > 0);
 				if (!measurable && game && game.me) {
 					// 对局中量不到锚点（容器暂缺 / 换局瞬间）→ 这一层先不画，避免闪一下全屏；菜单里没对局才退回全屏预览
@@ -1213,7 +1601,10 @@ export class SpinePlayer {
 						let side = Math.min(aw, ah);
 						const meEl = this.anchorElement("self");
 						if (meEl && meEl.getBoundingClientRect) {
-							const meRect = meEl.getBoundingClientRect();
+							const meRect = perfMode && frameSelfRect ? frameSelfRect : fxNativePerfOn() ? this.elementRectCached(meEl) : meEl.getBoundingClientRect();
+							if (perfMode) {
+								frameSelfRect = meRect;
+							}
 							const meSide = Math.min(meRect.width * sxr, meRect.height * syr);
 							if (meSide >= 4) {
 								side = meSide;
@@ -1225,6 +1616,9 @@ export class SpinePlayer {
 					const fcx = frameOffset.x + frameSize.x / 2;
 					const fcy = frameOffset.y + frameSize.y / 2;
 					const targetX = acx + moveX * aw;
+					if (perfMode || fxNativePerfOn()) {
+						fxFrameStats.anchor = "有:" + (node.key || "") + ":" + anchorKind + ":" + Math.round(aw) + "x" + Math.round(ah) + "@" + Math.round(targetX) + "," + Math.round(acy) + "/" + width + "x" + height + (anchorKind === "player" && node.anchorPlayer ? "|p" + node.anchorPlayer.playerid : "");
+					}
 					const targetY = acy + moveY * ah;
 					if (isStretch) {
 						// 锚点 + stretch：X/Y 各自铺满锚点框（矩阵在 begin() 后按锚点框宽高改）
@@ -1232,7 +1626,7 @@ export class SpinePlayer {
 						anchorBoxH = ah;
 						scene.camera.zoom = 1;
 						scene.camera.position.set(aspectX * fcx - (targetX - width / 2), aspectY * fcy - (targetY - height / 2), 0);
-						scene.camera.update();
+						if (!perfMode) scene.camera.update();
 					} else {
 						// 与全屏 fit 同一套公式，只是把视口宽高换成锚点框的 aw / ah：
 						// fitZoom = 世界单位/像素；camera.zoom 是「可见世界 = zoom × 视口」（px/单位 = 1/zoom）
@@ -1254,9 +1648,45 @@ export class SpinePlayer {
 						// 换算后屏幕 x = (aspectX * 世界x - 相机x) / zoom + w/2 → 相机应为 aspectX*fcx - (target - w/2)*zoom
 						// （之前写成 fcx - (target - w/2)*zoom/aspectX，aspect≠1 时会把画面挪偏 = 「调比例像位置也变了」）
 						scene.camera.position.set(aspectX * fcx - (targetX - width / 2) * zoom, aspectY * fcy - (targetY - height / 2) * zoom, 0);
-						scene.camera.update();
+						if (!perfMode) scene.camera.update();
 					}
 					// fxFrame 给 follow 层复用：锚点下记实际相机位置（不再用旧的质心 centerX/centerY）
+					if (fxCanvasClipOn() && !node.conf.noClip) {
+						// 按实际绘制范围算裁剪框（cover 溢出的部分也算进去，不然宽图会被裁没）
+						let spanW = 0;
+						let spanH = 0;
+						if (isStretch) {
+							spanW = anchorBoxW * userScale * Math.abs(aspectX);
+							spanH = anchorBoxH * userScale * Math.abs(aspectY);
+						} else {
+							const clipZoom = scene.camera.zoom || 1;
+							spanW = (frameSize.x / clipZoom) * Math.abs(aspectX);
+							spanH = (frameSize.y / clipZoom) * Math.abs(aspectY);
+						}
+						if (angleDeg) {
+							const spanMax = Math.max(spanW, spanH);
+							spanW = spanMax;
+							spanH = spanMax;
+						}
+						const halfW = Math.max(spanW / 2, aw / 2) + 16;
+						const halfH = Math.max(spanH / 2, ah / 2) + 16;
+						const boxX = Math.floor(targetX - halfW);
+						const boxY = Math.floor(targetY - halfH);
+						const boxW = Math.ceil(halfW * 2);
+						const boxH = Math.ceil(halfH * 2);
+						// targetX / targetY 本来就是 GL 坐标（y 向上，acy 已用 canvasRect.bottom - rect.bottom 翻过），不用再翻
+						scissorBox = { x: boxX, y: boxY, w: boxW, h: boxH };
+						if (!clipFull) {
+							if (!clipBox) {
+								clipBox = { x1: scissorBox.x, y1: scissorBox.y, x2: scissorBox.x + scissorBox.w, y2: scissorBox.y + scissorBox.h };
+							} else {
+								clipBox.x1 = Math.min(clipBox.x1, scissorBox.x);
+								clipBox.y1 = Math.min(clipBox.y1, scissorBox.y);
+								clipBox.x2 = Math.max(clipBox.x2, scissorBox.x + scissorBox.w);
+								clipBox.y2 = Math.max(clipBox.y2, scissorBox.y + scissorBox.h);
+							}
+						}
+					}
 					centerX = scene.camera.position.x;
 					centerY = scene.camera.position.y;
 				}
@@ -1302,17 +1732,88 @@ export class SpinePlayer {
 					scene.batcherShader.setUniform4x4f(spine.webgl.Shader.MVP_MATRIX, rotMatrix);
 				}
 			}
+			if (scissorBox) {
+				gl.enable(gl.SCISSOR_TEST);
+				gl.scissor(scissorBox.x, scissorBox.y, scissorBox.w, scissorBox.h);
+			}
 			scene.drawSkeleton(skeleton, !!node.conf.premultipliedAlpha);
+			if (scissorBox) {
+				gl.disable(gl.SCISSOR_TEST);
+			}
+			node.drawn = true;
+			if (fxCanvasClipOn() && !scissorBox) {
+				clipFull = true;
+			}
 			scene.end();
 			// 缓存本帧的取景参数，供 follow 的叠加层复用
-			node.fxFrame = { frameSize, frameOffset, userScale, isStretch, centerX, centerY, moveX, moveY, aspectX, aspectY };
+			if (perfMode) {
+				const fxFrame = node.fxFrame || (node.fxFrame = {});
+				fxFrame.frameSize = frameSize;
+				fxFrame.frameOffset = frameOffset;
+				fxFrame.userScale = userScale;
+				fxFrame.isStretch = isStretch;
+				fxFrame.centerX = centerX;
+				fxFrame.centerY = centerY;
+				fxFrame.moveX = moveX;
+				fxFrame.moveY = moveY;
+				fxFrame.aspectX = aspectX;
+				fxFrame.aspectY = aspectY;
+			} else {
+				node.fxFrame = { frameSize, frameOffset, userScale, isStretch, centerX, centerY, moveX, moveY, aspectX, aspectY };
+			}
+		}
+		if (fxCanvasClipOn()) {
+			let nextCrop = null;
+			if (!clipFull && clipBox && this.nodes.length) {
+				const baseLeft = this.crop ? this.crop.left : 0;
+				const baseTop = this.crop ? this.crop.top : 0;
+				const cssPerDev = viewWidth / Math.max(width, 1);
+				const cssX = baseLeft + clipBox.x1 * cssPerDev;
+				const cssRight = baseLeft + clipBox.x2 * cssPerDev;
+				const cssTop = baseTop + (viewHeight - clipBox.y2 * cssPerDev);
+				const cssBottom = baseTop + (viewHeight - clipBox.y1 * cssPerDev);
+				const fullW = window.innerWidth || document.documentElement.clientWidth || viewWidth;
+				const fullH = window.innerHeight || document.documentElement.clientHeight || viewHeight;
+				const left = Math.max(0, Math.floor(cssX));
+				const top = Math.max(0, Math.floor(cssTop));
+				const right = Math.min(fullW, Math.ceil(cssRight));
+				const bottom = Math.min(fullH, Math.ceil(cssBottom));
+				if (right - left > 4 && bottom - top > 4) {
+					nextCrop = { left, top, w: right - left, h: bottom - top };
+				}
+			}
+			this.crop = nextCrop;
 		}
 		if (!this.nodes.length) {
 			// 播完了：把排队中的下一条接上
 			this.drainQueue();
 		}
 		if (this.nodes.length) {
-			this.requestId = requestAnimationFrame((timestamp) => this.render(timestamp));
+			if (startedAt > 0 && this.isPrimary) {
+				const cost = (typeof performance !== "undefined" && performance.now ? performance.now() : 0) - startedAt;
+				if (cost >= 0 && cost < 1000) {
+					fxFrameStats.last = cost;
+					fxFrameStats.avg = fxFrameStats.frames === 0 ? cost : fxFrameStats.avg * 0.9 + cost * 0.1;
+					if (cost > fxFrameStats.max) {
+						fxFrameStats.max = cost;
+					}
+					fxFrameStats.frames++;
+					if (fxNativePerfOn()) {
+						autoPerfTune();
+					}
+					if (this._firstFrameAt) {
+						fxFrameStats.firstFrameMs = performance.now() - this._firstFrameAt;
+						this._firstFrameAt = 0;
+					}
+					fxFrameStats.verts = frameVertCount;
+					fxFrameStats.layers = renderNodes.length;
+				}
+			}
+			if (perfMode) {
+				fxSharedAdd(this.tickFn || (this.tickFn = (time) => this.render(time)));
+			} else {
+				this.requestId = requestAnimationFrame((timestamp) => this.render(timestamp));
+			}
 		} else {
 			this.stop();
 		}
@@ -1326,7 +1827,19 @@ export class SpinePlayer {
 		this.canvas = null;
 		this.gl = null;
 		this.webgl = null;
+		if (this.sizeObserver) {
+			this.sizeObserver.disconnect();
+			this.sizeObserver = null;
+		}
 		this.scene = null;
+		if (this.webgl) {
+			try {
+				const manager = this.webgl.assetManager;
+				if (manager && typeof manager.dispose === "function") {
+					manager.dispose();
+				}
+			} catch (error) {}
+		}
 		this.assets.clear();
 		this.skeletons.clear();
 		this.loading.clear();
@@ -1335,6 +1848,8 @@ export class SpinePlayer {
 }
 
 export const spinePlayer = new SpinePlayer();
+// 诊断帧统计只算主画布（两块画布同时播时不把帧数算双份）
+spinePlayer.isPrimary = true;
 // 第二块画布：专放「层级在将面 / 手牌之下」的素材（层级覆盖或 FX_MEDIA.layer <= 0）
 // 两块画布各管各的 → 同时间既有将面上又有将面下的特效时，不会再互相压下去
 const spinePlayerLow = new SpinePlayer();

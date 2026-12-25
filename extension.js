@@ -1,7 +1,7 @@
 // 武将特效 · 扩展入口（注册规则 / 设置项 / 钩子 / 进度条与常驻层 watcher；precontent 做旧配置迁移、预设初始化、布局切手杀）
 import { lib, game, ui } from "../../noname.js";
 import { FX_MEDIA, FX_VERSION } from "./src/data.js";
-import { FX_CFG, isBrowser, fxWarnings, fxScheduleIdle, fxWarn, fxIdleEnabled, fxIdleMinutes, fxKeepCount, preloadMode, preloadEnabled, fxAnimationAllowed, migrateLegacyMaps, migrateAnchorOverrides, initPresets, applyBuiltinPcPreset, applyBuiltinMobilePreset, isMediaDisabled, setMediaDisabled, fxHandShiftEnabled, fxSelfOnly } from "./src/settings.js";
+import { FX_CFG, isBrowser, fxWarnings, fxScheduleIdle, fxWarn, fxIdleEnabled, fxIdleMinutes, fxKeepCount, preloadMode, preloadEnabled, fxAnimationAllowed, migrateLegacyMaps, migrateAnchorOverrides, initPresets, applyBuiltinPcPreset, applyBuiltinMobilePreset, isMediaDisabled, setMediaDisabled, fxHandShiftEnabled, fxSelfOnly, fxPerfOn } from "./src/settings.js";
 import { stopBgm } from "./src/audio.js";
 import { spinePlayer, fxPlayers, fxPlayerFor } from "./src/spine.js";
 import { fxExtrasOf, playFxLocal, fxComputeFingerprint, fxCheckEngineVersion, fxReportMissingAssets } from "./src/media.js";
@@ -389,7 +389,8 @@ export default function () {
 				spinePlayer.preloadProgress = { total, done: total, running: false };
 				return;
 			}
-			const batch = keys.slice(index, index + PRELOAD_BATCH);
+			const batchSize = fxPerfOn() ? 1 : PRELOAD_BATCH;
+			const batch = keys.slice(index, index + batchSize);
 			index += batch.length;
 			let pending = batch.length;
 			const finishOne = () => {

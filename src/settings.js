@@ -39,6 +39,10 @@ export const FX_CFG = {
 	tuneLog: "extension_武将特效_记录最近触发",
 	selfOnly: "extension_武将特效_只播我自己的特效",
 	opacity: "extension_武将特效_全局不透明度",
+	perf: "extension_武将特效_性能优化",
+	nativePerf: "extension_武将特效_原生性能",
+	autoRatioMs: "extension_武将特效_自适应分辨率阈值",
+	canvasClip: "extension_武将特效_精准画布",
 };
 
 export const isBrowser = typeof window !== "undefined" && typeof document !== "undefined";
@@ -534,7 +538,11 @@ export function preloadMode() {
 	if (value === false || value === "off") {
 		return "off";
 	}
-	if (value === "all" || value === undefined || value === true) {
+	if (value === undefined) {
+		// 未设时的默认：手机默认「仅参战武将」（省内存）；电脑默认「全部」
+		return lib.config.touchscreen ? "match" : "all";
+	}
+	if (value === "all" || value === true) {
 		return "all";
 	}
 	// 其余当作「仅参战武将」
@@ -785,6 +793,60 @@ export function fxSelfOnly() {
 }
 
 // 全局不透明度倍率（百分比，默认 100 → 1.0；叠在素材自己的 opacity / fadeTo 之上）
+// 性能优化开关（设置项「性能优化」，默认关）
+export function fxPerfOn() {
+	return !!lib.config[FX_CFG.perf];
+}
+
+// 原生性能开关（设置项「原生性能」，默认关）
+export function fxNativePerfOn() {
+	return !!lib.config[FX_CFG.nativePerf];
+}
+
+// 精准画布开关（设置项「精准画布」，默认关）：锚点层只用 scissor 画它那块
+// 自适应分辨率阈值（ms）：默认 12，6~40
+export function fxAutoRatioMs() {
+	const value = Number(lib.config[FX_CFG.autoRatioMs]);
+	return Number.isFinite(value) && value >= 6 && value <= 40 ? value : 12;
+}
+
+export function fxCanvasClipOn() {
+	return !!lib.config[FX_CFG.canvasClip];
+}
+
+// 多块画布 / 覆盖层共用一个 rAF 调度
+const sharedTicks = new Set();
+let sharedRafId = 0;
+function sharedTick(time) {
+	sharedRafId = 0;
+	for (const tick of Array.from(sharedTicks)) {
+		if (!sharedTicks.has(tick)) {
+			continue;
+		}
+		try {
+			tick(time);
+		} catch (error) {
+			fxWarn("渲染回调失败：", error);
+		}
+	}
+	if (sharedTicks.size && !sharedRafId) {
+		sharedRafId = requestAnimationFrame(sharedTick);
+	}
+}
+export function fxSharedAdd(tick) {
+	sharedTicks.add(tick);
+	if (!sharedRafId) {
+		sharedRafId = requestAnimationFrame(sharedTick);
+	}
+}
+export function fxSharedRemove(tick) {
+	sharedTicks.delete(tick);
+	if (!sharedTicks.size && sharedRafId) {
+		cancelAnimationFrame(sharedRafId);
+		sharedRafId = 0;
+	}
+}
+
 export function fxOpacityScale() {
 	return fxNumberConfig(FX_CFG.opacity, 100, 0, 100) / 100;
 }

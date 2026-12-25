@@ -5,7 +5,7 @@
 // 画法照 素材\01_交付\进度条_无名杀显示方案.md；用独立的 2D canvas，不进 Spine 播放队列。
 import { lib, game, ui } from "../../../noname.js";
 import { FX_ROOT, FX_SMC_FULL } from "./data.js";
-import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, fxHandShiftEnabled, resolvedZIndex, fxPixelRatioCap, layoutBox, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, PROGRESS_FOLLOW_KEYS } from "./settings.js";
+import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, fxHandShiftEnabled, resolvedZIndex, fxPixelRatioCap, layoutBox, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, PROGRESS_FOLLOW_KEYS, fxPerfOn, fxNativePerfOn, fxSharedAdd, fxSharedRemove } from "./settings.js";
 
 const PROGRESS_DIR = `${FX_ROOT}/image/progress/`;
 const TICK_MS = 200;
@@ -26,6 +26,30 @@ const CM_CUT = [
 ];
 
 let canvas = null;
+// 原生性能：覆盖层尺寸缓存 / 上一帧绘制时间（限帧）
+let progressViewW = 0;
+let progressViewH = 0;
+let progressResizeObserver = null;
+let lastOverlayDrawAt = 0;
+// 原生性能：只清上一帧画过的区域（不再整屏 clearRect）
+let overlayDirty = null;
+let overlayLastDirty = null;
+function markOverlayDirty(x, y, w, h) {
+	if (!(w > 0) || !(h > 0)) {
+		return;
+	}
+	const pad = Math.max(48, Math.round(Math.max(w, h) * 0.15));
+	const rect = { x: x - pad, y: y - pad, w: w + pad * 2, h: h + pad * 2 };
+	if (!overlayDirty) {
+		overlayDirty = rect;
+		return;
+	}
+	const minX = Math.min(overlayDirty.x, rect.x);
+	const minY = Math.min(overlayDirty.y, rect.y);
+	const maxX = Math.max(overlayDirty.x + overlayDirty.w, rect.x + rect.w);
+	const maxY = Math.max(overlayDirty.y + overlayDirty.h, rect.y + rect.h);
+	overlayDirty = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
 let g2d = null;
 let tickTimer = null;
 let rafId = null;
@@ -105,14 +129,23 @@ function ensureCanvas() {
 	overlayHost().appendChild(el);
 	canvas = el;
 	g2d = el.getContext("2d");
+	if (typeof ResizeObserver === "function") {
+		progressResizeObserver = new ResizeObserver((entries) => {
+			for (const entry of entries) {
+				progressViewW = entry.contentRect.width;
+				progressViewH = entry.contentRect.height;
+			}
+		});
+		progressResizeObserver.observe(el);
+	}
 	return el;
 }
 function syncCanvas() {
 	const dpr = window.devicePixelRatio || 1;
 	const cap = fxPixelRatioCap();
 	const ratio = cap > 0 ? Math.min(dpr, cap) : dpr;
-	const w = Math.max(canvas.clientWidth || window.innerWidth || 1, 1);
-	const h = Math.max(canvas.clientHeight || window.innerHeight || 1, 1);
+	const w = Math.max(fxPerfOn() && progressViewW > 0 ? progressViewW : canvas.clientWidth || window.innerWidth || 1, 1);
+	const h = Math.max(fxPerfOn() && progressViewH > 0 ? progressViewH : canvas.clientHeight || window.innerHeight || 1, 1);
 	const pw = Math.max(Math.round(w * ratio), 1);
 	const ph = Math.max(Math.round(h * ratio), 1);
 	if (canvas.width !== pw) {
@@ -133,6 +166,8 @@ function clearOverlay() {
 		g2d.clearRect(0, 0, canvas.width, canvas.height);
 	}
 	canvas.style.visibility = "hidden";
+	overlayLastDirty = null;
+	overlayDirty = null;
 }
 
 // —— 状态 ——
@@ -292,7 +327,21 @@ export function progressHandShift() {
 	return { on: true, px: Math.max(16, Math.round(contentRight - a.right)) };
 }
 
+// 原生性能：锚点盒子缓存 150ms（对局里 DOM 每帧都在变，现测会强制同步回流）
+let anchorBoxCache = null;
 function anchorOf(me, type) {
+	if (fxNativePerfOn()) {
+		const now = Date.now();
+		if (anchorBoxCache && anchorBoxCache.me === me && anchorBoxCache.type === type && now - anchorBoxCache.at < 150) {
+			return anchorBoxCache.box;
+		}
+		const box = anchorOfRaw(me, type);
+		anchorBoxCache = { me, type, at: now, box };
+		return box;
+	}
+	return anchorOfRaw(me, type);
+}
+function anchorOfRaw(me, type) {
 	const a = cardBox(me);
 	if (!a || a.width < 4 || a.height < 4) {
 		return null;
@@ -339,6 +388,7 @@ function drawCountDigits(text, key, cx, topY, digH, boxW, boxH, mirror) {
 	// 位置偏移跟着进度条的朝向走：镜像（让位）时 x 取反 —— 没让位时「往左调 N」，让位后就是「往右 N」
 	cx += (mirror ? -1 : 1) * effectiveOffset(key, "x") * boxW;
 	topY -= effectiveOffset(key, "y") * boxH;
+	markOverlayDirty(cx - dH * 2, topY - dH * 0.5, dH * 4, dH * 2);
 	drawDigits(text, cx, topY, dH);
 }
 
@@ -504,6 +554,7 @@ function drawCaomaoButtons(x, y, w, h, state, mirror) {
 		const bh = (ready(btnBg) ? btnBg.naturalHeight : 52) * mul;
 		// 合成坐标里按钮占 [right-bw, right]；mirror 时整体翻到另一边（宽度不变、文字不翻）
 		const leftC = (mirror ? CM_W - right : right - bw) + btnOffX;
+	markOverlayDirty(x + leftC * sx, y + (cy - bh / 2) * sy, bw * sx, bh * sy);
 		if (ready(btnBg)) {
 			g2d.drawImage(btnBg, x + leftC * sx, y + (cy - bh / 2) * sy, bw * sx, bh * sy);
 		}
@@ -691,6 +742,13 @@ export function progressAnchorMirrored(mediaKey) {
 
 // 画一帧；返回 true = 还需要继续 rAF（曹髦要循环播能量层，或正在播一次性片段）
 function drawFrame(now) {
+	// 原生性能：覆盖层常驻 rAF（曹髦条）限到 ~30fps，视觉无差别
+	if (fxNativePerfOn()) {
+		if (lastOverlayDrawAt && now - lastOverlayDrawAt < 30) {
+			return true;
+		}
+		lastOverlayDrawAt = now;
+	}
 	if (!isBrowser) {
 		return false;
 	}
@@ -753,10 +811,18 @@ function drawFrame(now) {
 	}
 	const size = syncCanvas();
 	canvas.style.visibility = "visible";
-	g2d.clearRect(0, 0, size.w, size.h);
+	if (fxPerfOn() && overlayLastDirty) {
+		g2d.clearRect(overlayLastDirty.x, overlayLastDirty.y, overlayLastDirty.w, overlayLastDirty.h);
+	} else {
+		g2d.clearRect(0, 0, size.w, size.h);
+	}
+	if (fxPerfOn()) {
+		overlayDirty = null;
+	}
 	// 测试台调参（尺寸 / 比例 / 位置）
 	const tuned = applyTuning(box, progKey);
 	let { x, y, w, h, mirror } = tuned;
+	markOverlayDirty(x, y, w, h);
 	// 「层级」：这三条的 layer 覆盖值 → 覆盖层画布的 z-index（没设就 overlayZ()，比 spine 画布低 1）
 	const layerZ = layerOverride(progKey);
 	const zNow = layerZ !== null && layerZ !== undefined ? String(layerZ) : overlayZ();
@@ -807,6 +873,9 @@ function drawFrame(now) {
 		const cxComp = mirror ? CM_W - 231 : 231;
 		drawCountDigits(String(state.count), "prog_num_caomao", x + (cxComp * w) / CM_W, y + 198 * k, Math.max(9, Math.round(46 * k)), w, h, mirror);
 	}
+	if (fxPerfOn()) {
+		overlayLastDirty = overlayDirty;
+	}
 	return keep;
 }
 
@@ -814,10 +883,20 @@ function rafLoop(now) {
 	rafId = null;
 	try {
 		if (drawFrame(now)) {
-			rafId = requestAnimationFrame(rafLoop);
+			if (fxPerfOn()) {
+				rafId = -1;
+				fxSharedAdd(rafLoop);
+			} else {
+				rafId = requestAnimationFrame(rafLoop);
+			}
+		} else if (fxPerfOn()) {
+			fxSharedRemove(rafLoop);
 		}
 	} catch (error) {
 		fxWarn("进度条刷新失败：", error);
+		if (fxPerfOn()) {
+			fxSharedRemove(rafLoop);
+		}
 	}
 }
 function tick() {
@@ -829,7 +908,12 @@ function tick() {
 			return;
 		}
 		if (drawFrame(performance.now())) {
-			rafId = requestAnimationFrame(rafLoop);
+			if (fxPerfOn()) {
+				rafId = -1;
+				fxSharedAdd(rafLoop);
+			} else {
+				rafId = requestAnimationFrame(rafLoop);
+			}
 		}
 	} catch (error) {
 		fxWarn("进度条刷新失败：", error);
@@ -852,6 +936,7 @@ export function stopProgressWatcher() {
 		cancelAnimationFrame(rafId);
 		rafId = null;
 	}
+	fxSharedRemove(rafLoop);
 	if (canvas && canvas.parentNode) {
 		canvas.parentNode.removeChild(canvas);
 	}

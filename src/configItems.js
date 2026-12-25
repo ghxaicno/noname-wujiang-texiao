@@ -201,6 +201,43 @@ export const FX_CONFIG = {
 			["默认 3", "仅总开关开启时生效；超出就回收最久未用的"],
 		]),
 	},
+	性能优化: {
+		name: fxStyledName("性能优化"),
+		init: false,
+		intro: fxStyledIntro("不影响画面的纯省开销优化（默认关）", [
+			["开启", "每帧少扫顶点 / 补间零分配 / 同帧复用测量 / 共享 rAF / 全静帧跳过 / 进度条只清脏区 / 预加载分批、音效复用、镜像取景框预热"],
+			["关闭（默认）", "走原来的写法"],
+		]),
+	},
+	原生性能: {
+		name: fxStyledName("原生性能"),
+		init: false,
+		intro: fxStyledIntro("可能影响画面（位置 / 帧率 / 清晰度）的激进优化（默认关）", [
+			["开启", "锚点与元素矩形 150ms 缓存（位置最多慢 0.15s）、进度条限 30fps、自适应分辨率、关 MSAA、颜色兜底 30 帧扫一次"],
+			["建议", "和上面的「性能优化」一起开"],
+		]),
+	},
+	自适应分辨率阈值: {
+		name: fxStyledName("自适应分辨率阈值（ms）"),
+		init: "12",
+		input: true,
+		onblur() {
+			const value = Math.min(Math.max(Math.round(Number(this.innerHTML) || 12), 6), 40);
+			this.innerHTML = String(value);
+			game.saveConfig(FX_CFG.autoRatioMs, String(value));
+		},
+		intro: fxStyledIntro("「原生性能」里的自适应分辨率：平均每帧超过这个 ms 就自动降一档（默认 12）", [
+			["6~40，默认 12", "低于阈值的 40% 连续 4 次再慢慢升回"],
+		]),
+	},
+	精准画布: {
+		name: fxStyledName("精准画布"),
+		init: false,
+		intro: fxStyledIntro("只画锚点那一块（GPU scissor），省填充率", [
+			["开启", "锚在将面 / 手牌区 / 进度条等上面的层只光栅化它那块（含放大余量），全屏层不受影响"],
+			["关闭（默认）", "整块画布都参与光栅化"],
+		]),
+	},
 	// —— 声音 ——
 	分组声音: fxGroupTitle("声音", "#ece7ff"),
 	静音动画音效: {

@@ -36,6 +36,7 @@ export const FX_IMAGE = `${FX_ROOT}/image/`;
  *   opacity        整体透明度
  *   speed          播放速率（默认 1，停顿计时按它换算）
  *   anchor         "screen"（默认，全屏 fit）/ "self"（本地玩家武将框）/ "hand"（手牌区）/ "player"（本次播放指定的角色，规则里的 anchorPlayer；没指定到人 → 当全屏）
+ *   noClip         true = 「精准画布」时该素材不做 scissor 裁剪（个别宽图被裁时给单个素材关掉）
  *                  ——每帧现测元素矩形，按它自适应
  *                  也支持："arena" / "me" / "turn"（当前回合角色框）/ "seat:0"~"seat:7" / CSS 选择器（"#arena" 等）
  *   localOnly      只给本地玩家播（不联机广播；不是 game.me 的势赵云就不播）
@@ -351,5 +352,5 @@ export function fxLayerOf(mediaKey) {
 }
 
 // 扩展版本（改这里 + info.json 的 version，两处必须一致）
-// 1.0 = GitHub 首发版（公开纯代码版不带第三方运行时）；改版本号时同步 info.json 的 version
-export const FX_VERSION = "1.0";
+// 1.01 = 性能优化选项；改版本号时同步 info.json 的 version
+export const FX_VERSION = "1.01";

@@ -1,8 +1,8 @@
 // 武将特效 · 特效测试台（自建面板：调参 尺寸/位置/比例/层级/镜像 + 其它 开关/音频/暂停/胜利 九模式 + 武将分组/搜索/分页 + 六套预设 + 导出导入/全部重置）
 import { lib, game } from "../../../noname.js";
 import { FX_VERSION, FX_Z_PRESETS, FX_MEDIA, FX_VICTORY, FX_MEDIA_GROUPS, FX_HALO_KEYS } from "./data.js";
-import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale } from "./settings.js";
-import { spinePlayer, fxPlayers, fxPlayerFor } from "./spine.js";
+import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn } from "./settings.js";
+import { spinePlayer, fxPlayers, fxPlayerFor, fxFrameStats, fxSetPanelOpen } from "./spine.js";
 import { fxLabel, fxOrderedKeys, playFxLocal, assetFingerprint, fxComputeFingerprint, fxEngineVersion, PROGRESS_KEYS } from "./media.js";
 import { playVictoryVoice, stopVictoryVoice } from "./victory.js";
 import { showProgressPreview, hideProgressPreview, progressAnchorMirrored } from "./progress.js";
@@ -174,6 +174,7 @@ function updateAnchorFrame() {
 }
 
 export function closeTestPanel() {
+	fxSetPanelOpen(false);
 	// 关面板恢复为设置里的层级
 	setZIndexOverride("");
 	for (const player of fxPlayers) {
@@ -547,6 +548,7 @@ export function openTestPanel() {
 			lines.push(
 				`预设 ${PRESET_LABELS[presetActive()] || presetActive()} ｜ 特效 ${fxFxEnabled() ? "开" : "关"} ｜ 进度条让位 ${lib.config[FX_CFG.handShift] ? "开" : "关"} ｜ 特效层级 ${lib.config[FX_CFG.level] || "cards"} ｜ 渲染分辨率 ${lib.config[FX_CFG.ratio] || "native"} ｜ 预加载 ${lib.config[FX_CFG.preload] || "all"}`
 			);
+			lines.push(`每帧 ${fxFrameStats.avg.toFixed(2)}ms（最近 ${fxFrameStats.last.toFixed(2)} / 峰值 ${fxFrameStats.max.toFixed(2)} ｜ ${fxFrameStats.frames} 帧）｜ 性能优化 ${fxPerfOn() ? "开" : "关"} ｜ 原生性能 ${fxNativePerfOn() ? "开" : "关"} ｜ 首帧 ${fxFrameStats.firstFrameMs.toFixed(0)}ms ｜ ${fxFrameStats.layers} 层 ${fxFrameStats.verts} 顶点 ｜ 锚点 ${fxFrameStats.anchor || "-"}`);
 			lines.push(`警告 ${fxWarnings.length} 条${fxWarnings.length ? "：\n  " + fxWarnings.join("\n  ") : ""}`);
 			if (fxTriggerLogEnabled()) {
 				lines.push(`最近触发 ${fxTriggerLog.length} 条${fxTriggerLog.length ? "：\n  " + fxTriggerLog.join("\n  ") : "：（暂无）"}`);
@@ -1015,7 +1017,7 @@ export function openTestPanel() {
 	refreshInfoRow();
 	const statusTimer = setInterval(() => {
 		const layers = fxPlayers.flatMap((player) => player.nodes.map((node) => `${node.key}@${node.order || 0}`));
-		statusRow.textContent = `当前层(${layers.length})：${layers.join(" , ") || "无"}`;
+		statusRow.textContent = `当前层(${layers.length})：${layers.join(" , ") || "无"} ｜ 每帧 ${fxFrameStats.avg.toFixed(2)}ms 峰值 ${fxFrameStats.max.toFixed(2)} ｜ 首帧 ${fxFrameStats.firstFrameMs.toFixed(0)}ms ｜ ${fxFrameStats.layers} 层 ${fxFrameStats.verts} 顶点 ｜ 锚点 ${fxFrameStats.anchor || "-"}`;
 		refreshInfoRow();
 		updateAnchorFrame();
 	}, 250);
@@ -1508,6 +1510,7 @@ export function openTestPanel() {
 		detachDragListeners();
 	};
 	document.body.appendChild(panel);
+	fxSetPanelOpen(true);
 	// 位置：有记录就用上次的（先夹回可视区，不会跑出屏幕），没记录就按实测尺寸居中（游戏带 CSS zoom，百分比定位会偏）
 	const openZoom = game.documentZoom || 1;
 	const openRect = panel.getBoundingClientRect();

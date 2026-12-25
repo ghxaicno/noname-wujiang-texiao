@@ -128,7 +128,7 @@ export function startBgm(src, loop) {
 		});
 		if (!bgmState.checkTimer) {
 			// 只做音量同步：对局结束后不交还本体 BGM（保留特效 BGM 继续播放）
-			bgmState.checkTimer = setInterval(syncBgmVolume, 300);
+			bgmState.checkTimer = setInterval(syncBgmVolume, 1000);
 		}
 	};
 	const element = bgmState.element;
