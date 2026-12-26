@@ -7,8 +7,9 @@ import { spinePlayer, fxPlayers, fxPlayerFor } from "./src/spine.js";
 import { fxExtrasOf, playFxLocal, fxComputeFingerprint, fxCheckEngineVersion, fxReportMissingAssets } from "./src/media.js";
 import { closeTestPanel } from "./src/panel.js";
 import { showUpdateNotice } from "./src/notice.js";
-import { FX_RULES, ruleSkillId, buildRuleSkill } from "./src/rules.js";
-import { FX_CONFIG } from "./src/configItems.js";
+import { activeRules, ruleSkillId, buildRuleSkill } from "./src/rules.js";
+import { FX_CONFIG, fxSettingsHelp } from "./src/configItems.js";
+import { installMenuCollapse, uninstallMenuCollapse } from "./src/menuCollapse.js";
 import { installVictoryHook, uninstallVictoryHook } from "./src/victory.js";
 import { startHandFxWatcher, stopHandFxWatcher } from "./src/handfx.js";
 import { startProgressWatcher, stopProgressWatcher, progressHandShift } from "./src/progress.js";
@@ -22,6 +23,7 @@ const MECHANIC_DESCRIPTION = "为部分武将的技能补充 Spine 骨骼演出�
 // 机制的公开入口；具体注册逻辑在下面的扩展工厂里装配（供 nnkMechanic_tex_.install 调用）
 const texApi = {
 	install: null,
+	reload: null,
 };
 
 export const nnkMechanic_tex_ = {
@@ -268,7 +270,7 @@ export default function () {
 			collect(game.me.next);
 		}
 		const keys = new Set();
-		for (const rule of FX_RULES) {
+		for (const rule of activeRules()) {
 			const list = Array.isArray(rule.char) ? rule.char : rule.char ? [rule.char] : [];
 			if (list.length && !list.some((char) => chars.has(char))) {
 				continue;
@@ -470,13 +472,13 @@ export default function () {
 		}
 		const created = [];
 		try {
-			for (const rule of FX_RULES) {
-				if (!rule || !rule.skill) {
+			for (const rule of activeRules()) {
+				if (!rule) {
 					continue;
 				}
 				// media 可能是字符串键或 (event, player) => 键名；只能校验字符串形式
 				if (typeof rule.media === "string" && !FX_MEDIA[rule.media]) {
-					fxWarn("规则引用了未配置的素材：", rule.skill, rule.media);
+					fxWarn("规则引用了未配置的素材：", ruleSkillId(rule), rule.media);
 					continue;
 				}
 				const id = ruleSkillId(rule);
@@ -499,6 +501,13 @@ export default function () {
 		}
 		installed.push(...created);
 		return true;
+	};
+	// 外部规则表在测试台里改完 → 先把旧的规则技撤掉、再按新表装一遍（立刻生效）
+	texApi.reload = function () {
+		for (const id of installed.splice(0)) {
+			uninstallRule(id);
+		}
+		return texApi.install();
 	};
 
 	return {
@@ -573,6 +582,10 @@ export default function () {
 					stopBgm() {
 						stopBgm();
 					},
+					// 外部规则表改完重新装配规则技（测试台「保存规则表」调它）
+					reloadRules() {
+						return typeof texApi.reload === "function" ? !!texApi.reload() : false;
+					},
 				};
 			}
 			nnkMechanic_tex_.install();
@@ -586,6 +599,8 @@ export default function () {
 			try {
 				installDeleteGuard();
 				installRemoveGuard();
+				// 设置项：性能 / 预载与内存 / 排查（高级）三组默认收起，点标题展开
+				installMenuCollapse();
 			} catch (error) {
 				fxWarn("防误删初始化失败：", error);
 			}
@@ -639,6 +654,7 @@ export default function () {
 			try {
 				installDeleteGuard();
 				installRemoveGuard();
+				installMenuCollapse();
 			} catch (error) {
 				fxWarn("防误删初始化失败：", error);
 			}
@@ -647,6 +663,7 @@ export default function () {
 			try {
 				uninstallDeleteGuard();
 				uninstallRemoveGuard();
+				uninstallMenuCollapse();
 				uninstallVictoryHook();
 				stopHandShiftWatcher();
 				stopHandFxWatcher();
@@ -712,8 +729,8 @@ export default function () {
 				"<div>· <b>手杀神姜维</b>：神霈、回天、回天死亡</div>" +
 				"<div>· <b>胜利语音</b>：对局胜利后按「武将 + 已发动形态」播一条（势周瑜 / 势魏延 / 势太史慈 / 手杀曹髦 / 玄司马昭 / 势赵云 / 手杀神马超 / 手杀神姜维）</div>" +
 				"<div style='margin-top:6px'><b>测试台</b>：设置 → 扩展 → 武将特效 → 特效测试台（再点一次关闭）。上面两排按钮：调参〔尺寸 / 位置 / 比例 / 层级 / 镜像〕、其它〔开关 / 音频 / 暂停 / 胜利〕；下面可按武将筛选、搜索、分页，还有六套预设与配置导出 / 导入。</div>" +
-				"<div style='margin-top:6px'><b>调参怎么用</b>：点素材名试看 → 点 ± 微调（改动立刻存进当前预设）→ 想改回就点「重置」；只有「默认」（基准）改不动，电脑版 / 手机版 / 自定义1~3 都能直接调（电脑版 / 手机版 里点【重置】是还原成内置参数）。</div>" +
-				"<div style='margin-top:6px'><b>设置项</b>：锁定扩展（防误删）、特效测试台、记录最近触发（排查用）、特效层级、进度条让位、渲染分辨率、预加载素材、贴图闲置释放 + 闲置时间 / 保留套数、三个静音开关、音效 / 胜利语音 / 背景音音量。</div>" +
+				"<div style='margin-top:6px'><b>调参怎么用</b>：点素材名试看 → 点 ± 微调（改动立刻存进当前预设）→ 想改回就点「重置」；「位置」模式还能按住锚点框拖（只有有锚点的素材，全屏的用按钮）或键盘 ←→↑↓ 微调；只有「默认」（基准）改不动，电脑版 / 手机版 / 自定义1~3 都能直接调（电脑版 / 手机版 里点【重置】是还原成内置参数）。</div>" +
+				"<div style='margin-top:6px'><b>设置项</b>（性能 / 预载与内存 / 排查（高级）三组默认收起，点分组标题展开；每项的详细说明都在本页最后「设置项说明」那一节）：锁定扩展（防误删）、分组：安全（锁定扩展）、特效（启用特效总开关、特效测试台、只播我自己的特效、同一特效最小间隔、特效层级、全局不透明度、进度条让位）、性能（性能优化、原生性能、自适应分辨率阈值、渲染分辨率、特效帧率上限、精准画布）、预载与内存（预加载素材、贴图闲置释放 + 闲置时间 / 保留套数）、声音（三个静音开关 + 音效 / 胜利语音 / 背景音音量）、排查（高级）（记录最近触发、渲染异常自动停用 / 连续帧数 / 间歇警告）。</div>" +
 				"<div style='margin-top:6px'><b>三根进度条</b>：手杀神马超（霆竖条）、势魏延（壮誓双列）、手杀曹髦（道心剑形条），只显本地玩家；“进度条让位”开 → 贴将面右缘并让手牌区挪位，关 → 手牌区最右端上方。</div>" +
 				"<div style='margin-top:6px'><b>常见问题</b></div>" +
 				"<div>· 特效不播：看测试台底部“缺失”是不是 0（非 0 就重装完整包）；再看“预设”是不是“默认”（基准全是 1.0）。</div>" +
@@ -722,6 +739,7 @@ export default function () {
 				"<div>· 想关掉音效：设置里的“静音动画音效 / 静音背景音 / 静音胜利语音”，或测试台 → 音频 → 逐条开关。</div>" +
 				"<div>· 素材没播又不知道卡在哪：设置里打开“记录最近触发”，测试台底部会显示最近一次触发；再点“诊断”把版本 / 指纹 / 缺失 / 警告 / 最近触发一起复制出来。</div>" +
 				"<div>· 删除扩展：先在设置里关掉“锁定扩展（防误删）”，重开扩展菜单才会出现删除按钮。</div>" +
+				fxSettingsHelp() +
 				"</div>",
 		},
 		package: {

@@ -1,7 +1,7 @@
 // 武将特效 · Spine 播放器（WebGL 画布×2：主画布 + 低层级画布 / 骨骼缓存 / 每帧渲染 / 层级 / 锚点 / 补间 / 资源回收）
 import { lib, ui, game, _status } from "../../../noname.js";
 import { FX_ANIM, FX_IMAGE, FX_MEDIA, FX_RUNTIME, fxLayerOf } from "./data.js";
-import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale, fxPerfOn, fxNativePerfOn, fxCanvasClipOn, fxAutoRatioMs, fxSharedAdd, fxSharedRemove } from "./settings.js";
+import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, setMediaFault, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale, fxPerfOn, fxNativePerfOn, fxCanvasClipOn, fxAutoRatioMs, fxSharedAdd, fxSharedRemove, fxFrameIntervalMs, pushTriggerLog, fxFaultStopOn, fxFaultFrames, fxFaultLooseWarnOn } from "./settings.js";
 import { progressBarBox, progressBarZ } from "./progress.js";
 import { startBgm, resolveAudioSrc } from "./audio.js";
 
@@ -1270,7 +1270,99 @@ export class SpinePlayer {
 		}
 		return true;
 	}
+	// 排下一帧（性能优化开着走共享 rAF，关着走自己的 rAF）；已排过的先撤掉，避免排两次
+	scheduleNextFrame() {
+		if (fxPerfOn()) {
+			if (this.requestId === undefined) {
+				this.requestId = -1;
+			}
+			fxSharedAdd(this.tickFn || (this.tickFn = (time) => this.render(time)));
+			return;
+		}
+		if (this.requestId !== undefined) {
+			cancelAnimationFrame(this.requestId);
+		}
+		this.requestId = requestAnimationFrame((timestamp) => this.render(timestamp));
+	}
+
+	// 渲染异常：连续 N 帧（设置项，默认 3）抛错就熔断 —— 停掉这次播放 + 持久禁用该素材（texfx_faultDisabled，
+	// 不受预设锁定影响，测试台里点该条的「已关闭」就能开回来）；「渲染异常间歇警告」开着时，没到阈值也会
+	// 给同一个素材每分钟最多留一条警告（免得间歇出错完全静默）
+	onFrameError(error) {
+		const node = this.nodes && this.nodes.length ? this.nodes[this.nodes.length - 1] : null;
+		const key = (node && node.key) || "";
+		if (this._errKey !== key) {
+			this._errKey = key;
+			this._errCount = 0;
+			this._errFirst = error;
+		}
+		this._errCount = (this._errCount || 0) + 1;
+		const threshold = fxFaultFrames();
+		const first = this._errFirst || error;
+		const detail = (first && first.message) || first;
+		if (this._errCount >= threshold) {
+			this._errCount = 0;
+			this._errKey = null;
+			this._errFirst = null;
+			if (!key) {
+				this.stop();
+				this.warnFrameError(key, "渲染连续出错（没有正在播放的素材）", detail);
+				return;
+			}
+			if (!fxFaultStopOn()) {
+				// 关了自动停用：只记警告（同样每分钟最多一条），播放继续
+				this.warnFrameError(key, `渲染连续出错（未停用：设置里关了「渲染异常自动停用」）`, detail);
+				this.scheduleNextFrame();
+				return;
+			}
+			this.stop();
+			setMediaFault(key, true);
+			fxWarn(`渲染连续出错，已停用该特效：${key}`, detail);
+			pushTriggerLog(`渲染连续出错，已停用 ${key}`);
+			return;
+		}
+		if (fxFaultLooseWarnOn()) {
+			this.warnFrameError(key, `渲染出错（连续 ${this._errCount}/${threshold} 帧）`, detail);
+		}
+		this.scheduleNextFrame();
+	}
+
+	// 低频警告：同一个素材每分钟最多一条（免得每帧刷控制台与警告环）
+	warnFrameError(key, label, detail) {
+		const now = Date.now();
+		this._warnAt = this._warnAt || new Map();
+		const last = this._warnAt.get(key) || 0;
+		if (last && now - last < 60000) {
+			return;
+		}
+		this._warnAt.set(key, now);
+		fxWarn(key ? `${label}：${key}` : label, detail);
+		if (key) {
+			pushTriggerLog(`${label} ${key}`);
+		}
+	}
+
 	render(time) {
+		// 特效帧率上限（设置项，默认不限）：没到间隔就跳过这一帧，只限骨骼画布
+		const gap = fxFrameIntervalMs();
+		if (gap > 0 && this._drawAt && typeof time === "number" && time - this._drawAt < gap - 1) {
+			this.scheduleNextFrame();
+			return;
+		}
+		if (typeof time === "number") {
+			this._drawAt = time;
+		}
+		try {
+			this.frame(time);
+			this._errCount = 0;
+			this._errKey = null;
+			this._errFirst = null;
+		} catch (error) {
+			this.onFrameError(error);
+		}
+	}
+
+	frame(time) {
 		perfMode = fxPerfOn();
 		frameVertCount = 0;
 		colorFixFrame++;

@@ -1,7 +1,7 @@
 // 武将特效 · 播放入口（playFxLocal / playEffect / holdForFx）+ 素材排序 / 标签 / 指纹 / 本体版本检查 / 缺失报告
 import { lib, game, _status } from "../../../noname.js";
 import { FX_MEDIA, FX_MEDIA_LABELS, FX_MEDIA_ORDER, FX_MEDIA_GROUPS, FX_ROOT, FX_VERSION } from "./data.js";
-import { FX_CFG, isBrowser, isMediaDisabled, effectiveHoldSeconds, fxWarn, fxSelfOnly } from "./settings.js";
+import { FX_CFG, isBrowser, isMediaDisabled, effectiveHoldSeconds, fxWarn, fxSelfOnly, fxThrottleMs, pushTriggerLog } from "./settings.js";
 import { fxPlayers, fxPlayerFor } from "./spine.js";
 
 
@@ -45,10 +45,26 @@ function resolveAnchorPlayer(anchor) {
 	return list.find((p) => p && p.playerid === id) || null;
 }
 
+// 同一特效最小间隔用的时间表（按素材键记上次触发时间）
+const fxPlayStamps = new Map();
+
 export function playFxLocal(mediaKey, force, anchor, keepPrevious) {
 	// 被关掉的动画在游戏里不播（测试台用 force 仍可预览）
 	if (!force && isMediaDisabled(mediaKey)) {
 		return;
+	}
+	// 同一特效最小间隔（设置项，默认 0 = 不拦）：主素材距上次触发不足这个时间就整条跳过（叠加层一起跳）
+	if (!force) {
+		const throttleMs = fxThrottleMs();
+		if (throttleMs > 0) {
+			const now = Date.now();
+			const stamp = fxPlayStamps.get(mediaKey) || 0;
+			if (stamp && now - stamp < throttleMs) {
+				pushTriggerLog(`节流跳过 ${mediaKey}（最小间隔 ${Math.round(throttleMs / 100) / 10}s）`);
+				return;
+			}
+			fxPlayStamps.set(mediaKey, now);
+		}
 	}
 	const anchorPlayer = resolveAnchorPlayer(anchor);
 	// 按层级选画布：将面下的走低层级画布（两块画布互不影响）

@@ -1,11 +1,11 @@
 // 武将特效 · 触发规则表与规则技能生成（FX_RULES / buildRuleSkill）
-import { game, _status } from "../../../noname.js";
-import { FX_WEIYAN_LOSE, FX_WEIYAN_AWAKEN, FX_WEIYAN_SKIN, FX_TSJ_SKIN_ANIM } from "./data.js";
+import { lib, game, _status } from "../../../noname.js";
+import { FX_MEDIA, FX_WEIYAN_LOSE, FX_WEIYAN_AWAKEN, FX_WEIYAN_SKIN, FX_TSJ_SKIN_ANIM } from "./data.js";
 import { stopBgmEffect } from "./audio.js";
 import { playEffect, holdForFx } from "./media.js";
 import { setTingweiHold, refreshXiongziArt, refreshHandFxNow } from "./handfx.js";
 import { refreshHaloNow } from "./halo.js";
-import { pushTriggerLog, fxPerfOn, fxNativePerfOn, fxCanvasClipOn } from "./settings.js";
+import { FX_CFG, pushTriggerLog, fxWarn, fxPerfOn, fxNativePerfOn, fxCanvasClipOn } from "./settings.js";
 import { fxFrameStats } from "./spine.js";
 
 // 势周瑜技能名特效选色：火形态（雄姿选选项一 → storage …2）= 红，水形态（选选项二 → …1）= 蓝；
@@ -352,7 +352,119 @@ export const FX_RULES = [
 	// 以后加武将示例（改这里 + 放素材即可）：
 	// { char: ["xxx"], skill: "yyy", point: "After", media: "xxx_fx" },
 	// { char: ["zzz"], skill: "www", point: "phaseZhunbeiBegin", media: "zzz_fx" },
+	// C2 卡牌规则（不绑武将，按牌触发）：
+	// { card: "sha", media: "card_sha" },                              // 任何人使用【杀】
+	// { card: ["sha", "huosha"], point: "respond", media: "card_sha" }, // 打出杀 / 火杀
+	// { cardType: "trick", point: "useCard", media: "card_trick" },     // 任何人使用锦囊
+	// { nature: "thunder", point: "damageEnd", role: "source", media: "card_thunder" }, // 雷属性伤害
 ];
+
+// —— B3：规则表放宽 ——
+// 1) 简化写法：point 省略 = "After"；char 省略 = 任意角色；media 省略 = 取与 skill 同名的素材键
+//    （option / stopBgm / refresh 这类本来就不带 media 的规则照旧，不会因为省略 media 被当成漏写）
+// 2) 外部规则表：lib.config[texfx_customRules] 里存一段 JSON 数组，跟 FX_RULES 合并（只留白名单字段，不能写函数）
+// 3) C2 卡牌规则：不写 skill，用 card / cardType / nature 筛牌（省略 point = useCard）
+export const CUSTOM_RULE_FIELDS = ["id", "char", "skill", "point", "media", "preload", "once", "stopBgm", "keepPrevious", "events", "role", "firstDo", "option", "card", "cardType", "nature"];
+
+// C2：卡牌规则 —— 不写 skill，用 card / cardType / nature 筛牌
+function isCardRule(rule) {
+	return !!(rule && (rule.card !== undefined || rule.cardType !== undefined || rule.nature !== undefined));
+}
+
+function fillRuleDefaults(input) {
+	const rule = Object.assign({}, input || {});
+	const cardRule = isCardRule(rule);
+	if (!cardRule && (typeof rule.skill !== "string" || !rule.skill)) {
+		return null;
+	}
+	if (!rule.point && !(Array.isArray(rule.events) && rule.events.length)) {
+		// 卡牌规则省略 point → 使用该牌时（useCard）；老规则仍是 After
+		rule.point = cardRule ? "useCard" : "After";
+	}
+	if (rule.char === undefined || rule.char === null) {
+		rule.char = [];
+	} else if (!Array.isArray(rule.char)) {
+		rule.char = [rule.char];
+	}
+	if (rule.card !== undefined && !Array.isArray(rule.card)) {
+		rule.card = [rule.card];
+	}
+	if (!rule.option && !rule.stopBgm && !rule.refresh && rule.media === undefined) {
+		// media 省略 → 同名素材键（卡牌规则没有同名素材键，得自己写 media）；又没写、又没同名素材 → 这条跳过
+		if (rule.skill && FX_MEDIA[rule.skill]) {
+			rule.media = rule.skill;
+		} else {
+			return null;
+		}
+	}
+	return rule;
+}
+
+function readCustomRuleList() {
+	let custom = lib.config[FX_CFG.customRules];
+	if (typeof custom === "string") {
+		const text = custom.trim();
+		if (!text) {
+			return [];
+		}
+		try {
+			custom = JSON.parse(text);
+		} catch (error) {
+			fxWarn("外部规则表不是合法 JSON，已忽略：", (error && error.message) || error);
+			return [];
+		}
+	}
+	if (custom === undefined || custom === null) {
+		return [];
+	}
+	if (!Array.isArray(custom)) {
+		fxWarn("外部规则表要是一个数组，已忽略");
+		return [];
+	}
+	return custom;
+}
+
+// 当前生效的规则表 = FX_RULES（补齐默认值）+ 外部规则表
+export function activeRules() {
+	const out = [];
+	const seen = new Set();
+	const add = (rule) => {
+		const id = ruleSkillId(rule);
+		if (seen.has(id)) {
+			fxWarn("规则 id 重复，已跳过：", id);
+			return;
+		}
+		seen.add(id);
+		out.push(rule);
+	};
+	for (const rule of FX_RULES) {
+		const filled = fillRuleDefaults(rule);
+		if (!filled) {
+			fxWarn("内置规则写法不完整，已跳过：", rule && (rule.id || rule.skill));
+			continue;
+		}
+		add(filled);
+	}
+	readCustomRuleList().forEach((raw, index) => {
+		if (!raw || typeof raw !== "object") {
+			fxWarn("外部规则表第", index + 1, "条不是对象，已跳过");
+			return;
+		}
+		const clean = {};
+		for (const key of Object.keys(raw)) {
+			if (CUSTOM_RULE_FIELDS.includes(key)) {
+				clean[key] = raw[key];
+			}
+		}
+		const filled = fillRuleDefaults(clean);
+		if (!filled) {
+			fxWarn("外部规则表第", index + 1, "条缺少 skill / card 或 media，已跳过");
+			return;
+		}
+		add(filled);
+	});
+	return out;
+}
 
 // —— 最近触发记录（排查用）：设置里开「记录最近触发」后才真的记 ——
 function triggerLogText(rule, mediaKey, player) {
@@ -370,6 +482,12 @@ export function ruleSkillId(rule) {
 		return String(rule.id).replace(/[^a-zA-Z0-9_]/g, "_");
 	}
 	const owner = rule.char && rule.char.length ? rule.char[0] : "any";
+	if (!rule.skill) {
+		// 卡牌规则：tex_fx_card_<第一个牌名 / 类型 / 属性>[_<武将>]_<事件>
+		const card = Array.isArray(rule.card) && rule.card.length ? rule.card[0] : rule.cardType || rule.nature || "any";
+		const ownerPart = rule.char && rule.char.length ? `_${rule.char[0]}` : "";
+		return `tex_fx_card_${card}${ownerPart}_${rule.point || "useCard"}`.replace(/[^a-zA-Z0-9_]/g, "_");
+	}
 	return `tex_fx_${owner}_${rule.skill}_${rule.point || "After"}`.replace(/[^a-zA-Z0-9_]/g, "_");
 }
 
@@ -378,6 +496,10 @@ export function ruleSkillId(rule) {
 function ruleTriggerName(rule) {
 	const skill = rule.skill;
 	const point = rule.point || "After";
+	if (!skill) {
+		// 卡牌规则没有 skill：point 本身就是引擎事件名（默认 useCard）
+		return point;
+	}
 	if (point.startsWith("cost")) {
 		const tail = point.slice(4);
 		return `${skill}_cost${["After", "End", "Begin", "Before"].includes(tail) ? tail : ""}`;
@@ -386,6 +508,31 @@ function ruleTriggerName(rule) {
 		return `${skill}${point}`;
 	}
 	return point;
+}
+
+// C2 卡牌规则：属性筛选（火 / 雷）—— 牌看 card.hasNature / card.nature，伤害事件看 event.hasNature
+function matchNature(event, card, nature) {
+	if (card && typeof card.hasNature === "function") {
+		try {
+			if (card.hasNature(nature)) {
+				return true;
+			}
+		} catch (error) {}
+	}
+	if (event && typeof event.hasNature === "function") {
+		try {
+			if (event.hasNature(nature)) {
+				return true;
+			}
+		} catch (error) {}
+	}
+	const sep = (lib && lib.natureSeparator) || "|";
+	for (const source of [event && event.nature, card && card.nature]) {
+		if (typeof source === "string" && source && source.split(sep).includes(nature)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // 依据 FX_RULES 里的一条配置生成一个全局监听技能（player/global 触发 + 播放 + 停顿）
@@ -404,6 +551,24 @@ export function buildRuleSkill(rule) {
 		filter(event, player) {
 			if (onceKey && player.storage && player.storage[onceKey]) {
 				return false;
+			}
+			// C2 卡牌规则：按牌名 / 牌类型 / 属性筛（多个条件是「且」）
+			if (rule.card || rule.cardType || rule.nature) {
+				const card = event && event.card;
+				const cardName = card && card.name ? card.name : "";
+				const cardType = card && card.type ? card.type : "";
+				if (rule.card) {
+					const cardList = Array.isArray(rule.card) ? rule.card : [rule.card];
+					if (!cardList.includes(cardName)) {
+						return false;
+					}
+				}
+				if (rule.cardType && cardType !== rule.cardType) {
+					return false;
+				}
+				if (rule.nature && !matchNature(event, card, rule.nature)) {
+					return false;
+				}
 			}
 			if (rule.char && rule.char.length) {
 				const names = [player.name, player.name1, player.name2];

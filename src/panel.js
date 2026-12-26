@@ -1,7 +1,7 @@
 // 武将特效 · 特效测试台（自建面板：调参 尺寸/位置/比例/层级/镜像 + 其它 开关/音频/暂停/胜利 九模式 + 武将分组/搜索/分页 + 六套预设 + 导出导入/全部重置）
 import { lib, game } from "../../../noname.js";
 import { FX_VERSION, FX_Z_PRESETS, FX_MEDIA, FX_VICTORY, FX_MEDIA_GROUPS, FX_HALO_KEYS } from "./data.js";
-import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn } from "./settings.js";
+import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, clearAllMediaFaults, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn } from "./settings.js";
 import { spinePlayer, fxPlayers, fxPlayerFor, fxFrameStats, fxSetPanelOpen } from "./spine.js";
 import { fxLabel, fxOrderedKeys, playFxLocal, assetFingerprint, fxComputeFingerprint, fxEngineVersion, PROGRESS_KEYS } from "./media.js";
 import { playVictoryVoice, stopVictoryVoice } from "./victory.js";
@@ -120,8 +120,85 @@ let anchorFrameKey = "";
 let anchorFrameAnchor = null;
 let anchorFrameNode = null;
 let anchorFrameLabel = null;
+// B1 拖动调位置：位置模式下、素材有锚点（非全屏）且当前预设可调时，锚点框可以按住拖动改 offset
+let anchorFrameDragMode = false;
+const anchorFrameDrag = { active: false, key: "", startX: 0, startY: 0, baseX: 0, baseY: 0, w: 1, h: 1, saveAt: 0, pendingX: null, pendingY: null };
+
+function anchorFramePoint(event) {
+	const touch = event.touches && event.touches.length ? event.touches[0] : event.changedTouches && event.changedTouches.length ? event.changedTouches[0] : event;
+	return { x: Number(touch.clientX) || 0, y: Number(touch.clientY) || 0 };
+}
+
+// 拖动中：像素差换算成 offset（1.0 = 锚点框的宽 / 高）；x 往右为正、y 往上为正
+function anchorFrameDragMove(event) {
+	if (!anchorFrameDrag.active || !anchorFrameDrag.key) {
+		return;
+	}
+	const point = anchorFramePoint(event);
+	anchorFrameDrag.pendingX = anchorFrameDrag.baseX + (point.x - anchorFrameDrag.startX) / Math.max(anchorFrameDrag.w, 1);
+	anchorFrameDrag.pendingY = anchorFrameDrag.baseY - (point.y - anchorFrameDrag.startY) / Math.max(anchorFrameDrag.h, 1);
+	if (event.cancelable && typeof event.preventDefault === "function") {
+		event.preventDefault();
+	}
+	// 写入节流 60ms：拖动时不要每个 move 都写配置
+	if (Date.now() - anchorFrameDrag.saveAt >= 60) {
+		anchorFrameDragFlush();
+	}
+}
+
+function anchorFrameDragFlush() {
+	if (!anchorFrameDrag.key || typeof anchorFrameDrag.pendingX !== "number") {
+		return;
+	}
+	saveOffset(anchorFrameDrag.key, "x", anchorFrameDrag.pendingX);
+	saveOffset(anchorFrameDrag.key, "y", anchorFrameDrag.pendingY);
+	anchorFrameDrag.saveAt = Date.now();
+}
+
+function anchorFrameDragEnd() {
+	if (!anchorFrameDrag.active) {
+		return;
+	}
+	anchorFrameDragFlush();
+	anchorFrameDrag.active = false;
+	anchorFrameDrag.pendingX = null;
+	anchorFrameDrag.pendingY = null;
+	window.removeEventListener("mousemove", anchorFrameDragMove);
+	window.removeEventListener("mouseup", anchorFrameDragEnd);
+	window.removeEventListener("touchmove", anchorFrameDragMove);
+	window.removeEventListener("touchend", anchorFrameDragEnd);
+	window.removeEventListener("touchcancel", anchorFrameDragEnd);
+}
+
+function anchorFrameDragStart(event) {
+	if (!anchorFrameDragMode || !anchorFrameKey || !presetEditable(anchorFrameKey)) {
+		return;
+	}
+	const point = anchorFramePoint(event);
+	const rect = anchorFrameNode && anchorFrameNode.getBoundingClientRect ? anchorFrameNode.getBoundingClientRect() : null;
+	anchorFrameDrag.active = true;
+	anchorFrameDrag.key = anchorFrameKey;
+	anchorFrameDrag.startX = point.x;
+	anchorFrameDrag.startY = point.y;
+	anchorFrameDrag.baseX = effectiveOffset(anchorFrameKey, "x");
+	anchorFrameDrag.baseY = effectiveOffset(anchorFrameKey, "y");
+	anchorFrameDrag.w = rect && rect.width > 4 ? rect.width : 100;
+	anchorFrameDrag.h = rect && rect.height > 4 ? rect.height : 100;
+	anchorFrameDrag.pendingX = null;
+	anchorFrameDrag.pendingY = null;
+	anchorFrameDrag.saveAt = 0;
+	if (event.cancelable && typeof event.preventDefault === "function") {
+		event.preventDefault();
+	}
+	window.addEventListener("mousemove", anchorFrameDragMove);
+	window.addEventListener("mouseup", anchorFrameDragEnd);
+	window.addEventListener("touchmove", anchorFrameDragMove, { passive: false });
+	window.addEventListener("touchend", anchorFrameDragEnd);
+	window.addEventListener("touchcancel", anchorFrameDragEnd);
+}
 
 function hideAnchorFrame() {
+	anchorFrameDragEnd();
 	if (anchorFrameNode) {
 		anchorFrameNode.style.display = "none";
 	}
@@ -138,6 +215,8 @@ function updateAnchorFrame() {
 		return;
 	}
 	const kind = conf.anchor || "screen";
+	// B1：位置模式 + 有锚点（非全屏）+ 当前预设可调 → 这个框可以按住拖动
+	const draggable = anchorFrameDragMode && kind !== "screen" && !!anchorFrameKey && presetEditable(anchorFrameKey);
 	let rect = null;
 	if (kind === "screen") {
 		rect = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
@@ -159,6 +238,8 @@ function updateAnchorFrame() {
 			"position:absolute;left:0px;top:-16px;font-size:11px;line-height:14px;color:#ff9b9b;white-space:nowrap;" +
 			"text-shadow:0 1px 1px rgba(0,0,0,0.9)";
 		anchorFrameNode.appendChild(anchorFrameLabel);
+		anchorFrameNode.addEventListener("mousedown", anchorFrameDragStart);
+		anchorFrameNode.addEventListener("touchstart", anchorFrameDragStart, { passive: false });
 		document.body.appendChild(anchorFrameNode);
 	}
 	if (!rect || rect.width < 2 || rect.height < 2) {
@@ -170,7 +251,12 @@ function updateAnchorFrame() {
 	anchorFrameNode.style.top = `${Math.round(rect.top)}px`;
 	anchorFrameNode.style.width = `${Math.round(rect.width)}px`;
 	anchorFrameNode.style.height = `${Math.round(rect.height)}px`;
-	anchorFrameLabel.textContent = `${FX_ANCHOR_TAGS[kind] || kind} ${Math.round(rect.width)}×${Math.round(rect.height)}`;
+	anchorFrameNode.style.pointerEvents = draggable ? "auto" : "none";
+	anchorFrameNode.style.cursor = draggable ? "move" : "";
+	if (!draggable) {
+		anchorFrameDragEnd();
+	}
+	anchorFrameLabel.textContent = `${FX_ANCHOR_TAGS[kind] || kind} ${Math.round(rect.width)}×${Math.round(rect.height)}${draggable ? " ｜拖动改位置" : ""}`;
 }
 
 export function closeTestPanel() {
@@ -358,6 +444,8 @@ export function openTestPanel() {
 			adjustMode = "position";
 			refreshMode();
 			renderPage();
+			// 位置模式：自动打开锚点框（拖动要拿它当把手）
+			setAnchorFrameOn(true);
 		}
 	}, "padding:2px 10px;font-size:12px");
 	const toggleModeBtn = makeSpan("开关", () => {
@@ -410,6 +498,8 @@ export function openTestPanel() {
 		}
 	}, "padding:2px 10px;font-size:12px");
 	const refreshMode = () => {
+		// B1：只有「位置」模式才允许拖锚点框
+		anchorFrameDragMode = adjustMode === "position";
 		scaleModeBtn.style.background = adjustMode === "scale" ? "rgba(120,180,255,0.35)" : "transparent";
 		positionModeBtn.style.background = adjustMode === "position" ? "rgba(120,180,255,0.35)" : "transparent";
 		toggleModeBtn.style.background = adjustMode === "toggle" ? "rgba(120,180,255,0.35)" : "transparent";
@@ -728,6 +818,35 @@ export function openTestPanel() {
 				ioTip.textContent = "诊断文本已生成，点「复制」拷走（里面只有版本 / 指纹 / 缺失 / 警告 / 最近触发）";
 			}, "min-width:40px;margin-left:2px;padding:2px 4px;font-size:12px")
 		);
+		// B3：外部规则表（JSON 数组，跟 FX_RULES 合并；保存后立刻重装规则技）
+		const saveRulesBtn = makeSpan("保存规则表", () => {
+			const text = String(ioArea.value || "").trim();
+			if (text) {
+				try {
+					const parsed = JSON.parse(text);
+					if (!Array.isArray(parsed)) {
+						throw new Error("要是一个 JSON 数组");
+					}
+				} catch (error) {
+					ioTip.textContent = `规则表没保存：${(error && error.message) || "不是合法 JSON 数组"}`;
+					return;
+				}
+			}
+			game.saveConfig(FX_CFG.customRules, text);
+			const ok = typeof window !== "undefined" && window.nnTexFx && typeof window.nnTexFx.reloadRules === "function" ? window.nnTexFx.reloadRules() : false;
+			ioTip.textContent = ok ? "规则表已保存并立刻生效（旧规则技已撕、按新表重装）" : "规则表已保存（下次加载扩展时生效）";
+		}, "min-width:70px;margin-left:2px;padding:2px 4px;font-size:12px");
+		searchRow.appendChild(
+			makeSpan("规则表", () => {
+				const current = typeof lib.config[FX_CFG.customRules] === "string" ? lib.config[FX_CFG.customRules] : "";
+				ioArea.style.display = "block";
+				ioArea.value = current;
+				applyImportBtn.style.display = "none";
+				copyOutBtn.style.display = "";
+				ioTip.textContent = '外部规则表（JSON 数组）例：[{"char":["pot_zhouyu"],"skill":"potxiongzi","point":"costAfter","media":"szy_huo"}]；media 省略 → 取与 skill 同名的素材键，point 省略 → After，char 省略 → 任意角色；填完点「保存规则表」（只能写字符串 / 数字 / 数组 / 对象，写不了函数）';
+			}, "min-width:46px;margin-left:2px;padding:2px 4px;font-size:12px")
+		);
+		searchRow.appendChild(saveRulesBtn);
 		searchRow.appendChild(applyImportBtn);
 		searchRow.appendChild(copyOutBtn);
 		box.appendChild(searchRow);
@@ -812,11 +931,15 @@ export function openTestPanel() {
 		}, "padding:2px 8px;font-size:12px")
 	);
 	// 锚点框：把当前预览素材的锚点元素在屏幕上描出来（调位置 / 尺寸时看单位框在哪）
-	const anchorBtn = makeSpan("锚点框：关", () => {
-		anchorFrameOn = !anchorFrameOn;
+	// 锚点框开关（位置模式会自动打开它 —— 拖动要用它当把手）
+	function setAnchorFrameOn(value) {
+		anchorFrameOn = !!value;
 		anchorBtn.textContent = anchorFrameOn ? "锚点框：开" : "锚点框：关";
 		anchorBtn.style.background = anchorFrameOn ? "rgba(255,120,120,0.30)" : "transparent";
 		updateAnchorFrame();
+	}
+	const anchorBtn = makeSpan("锚点框：关", () => {
+		setAnchorFrameOn(!anchorFrameOn);
 	}, "padding:2px 8px;font-size:12px");
 	zRow.appendChild(anchorBtn);
 	// 面板打开时默认「盖住界面」，关闭面板会回到设置里的值
@@ -1364,9 +1487,13 @@ export function openTestPanel() {
 					makeSpan("全部开启", () => {
 						// 全部开启：把禁用表整个清空（默认预设不可调，跟单个开关一样拦住）
 						if (!presetEditable(mediaKey)) {
+							// 熔断禁用（渲染连续出错）不受预设锁定影响，先清掉再提示
+							clearAllMediaFaults();
 							ioTip.textContent = "当前预设是「默认」（基准，不可调）→ 切到 电脑版 / 手机版 / 自定义1~3 再调";
+							renderPage();
 							return;
 						}
+						clearAllMediaFaults();
 						game.saveConfig(FX_CFG.disabled, []);
 						renderPage();
 					}, "min-width:64px;margin:0 1px;padding:2px 6px;font-size:12px")
@@ -1505,10 +1632,46 @@ export function openTestPanel() {
 		hideHaloPreview();
 		dragOrigin = null;
 		clearInterval(statusTimer);
+		window.removeEventListener("keydown", onPanelKeyDown);
+		anchorFrameDragEnd();
+		anchorFrameDragMode = false;
 		panel.removeEventListener("mousedown", onDragStart);
 		panel.removeEventListener("touchstart", onDragStart, { passive: true });
 		detachDragListeners();
 	};
+	// B1：位置模式 + 当前预览的那条素材 → ←→↑↓ 做键盘微调（搜索框等输入控件聚焦时不抢键）
+	const onPanelKeyDown = (event) => {
+		if (adjustMode !== "position" || !anchorFrameKey || !presetEditable(anchorFrameKey)) {
+			return;
+		}
+		const target = event.target;
+		if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+			return;
+		}
+		let axis = "";
+		let sign = 0;
+		if (event.key === "ArrowLeft") {
+			axis = "x";
+			sign = -1;
+		} else if (event.key === "ArrowRight") {
+			axis = "x";
+			sign = 1;
+		} else if (event.key === "ArrowUp") {
+			axis = "y";
+			sign = 1;
+		} else if (event.key === "ArrowDown") {
+			axis = "y";
+			sign = -1;
+		}
+		if (!axis) {
+			return;
+		}
+		saveOffset(anchorFrameKey, axis, effectiveOffset(anchorFrameKey, axis) + sign * positionStep);
+		if (typeof event.preventDefault === "function") {
+			event.preventDefault();
+		}
+	};
+	window.addEventListener("keydown", onPanelKeyDown);
 	document.body.appendChild(panel);
 	fxSetPanelOpen(true);
 	// 位置：有记录就用上次的（先夹回可视区，不会跑出屏幕），没记录就按实测尺寸居中（游戏带 CSS zoom，百分比定位会偏）

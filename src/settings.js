@@ -43,6 +43,14 @@ export const FX_CFG = {
 	nativePerf: "extension_武将特效_原生性能",
 	autoRatioMs: "extension_武将特效_自适应分辨率阈值",
 	canvasClip: "extension_武将特效_精准画布",
+	throttle: "extension_武将特效_同一特效最小间隔",
+	fpsCap: "extension_武将特效_特效帧率上限",
+	faultDisabled: "texfx_faultDisabled",
+	faultStop: "extension_武将特效_渲染异常自动停用",
+	faultFrames: "extension_武将特效_渲染异常连续帧数",
+	faultLoose: "extension_武将特效_渲染异常间歇警告",
+	customRules: "texfx_customRules",
+	showAdvanced: "texfx_showAdvanced",
 };
 
 export const isBrowser = typeof window !== "undefined" && typeof document !== "undefined";
@@ -587,6 +595,24 @@ export function saveScale(mediaKey, value) {
 
 const DISABLED_CONFIG_KEY = FX_CFG.disabled;
 
+// 自动熔断禁用（渲染连续出错）：单独一张表，不受「默认」预设锁定影响（默认预设下也生效、也能开回来）
+const FAULT_CONFIG_KEY = FX_CFG.faultDisabled;
+function savedFaults() {
+	const saved = lib.config[FAULT_CONFIG_KEY];
+	return Array.isArray(saved) ? saved.slice() : [];
+}
+export function setMediaFault(mediaKey, faulty) {
+	mediaKey = tuningKey(mediaKey);
+	const list = savedFaults().filter((key) => key !== mediaKey);
+	if (faulty) {
+		list.push(mediaKey);
+	}
+	game.saveConfig(FAULT_CONFIG_KEY, list);
+}
+export function clearAllMediaFaults() {
+	game.saveConfig(FAULT_CONFIG_KEY, []);
+}
+
 
 function savedDisabled() {
 	const saved = lib.config[DISABLED_CONFIG_KEY];
@@ -595,10 +621,14 @@ function savedDisabled() {
 
 export function isMediaDisabled(mediaKey) {
 	mediaKey = tuningKey(mediaKey);
-	return savedDisabled().includes(mediaKey);
+	return savedDisabled().includes(mediaKey) || savedFaults().includes(mediaKey);
 }
 
 export function setMediaDisabled(mediaKey, disabled) {
+	// 解除永远允许（渲染熔断的禁用也要能开回来）；「默认」预设的锁定只管「关掉」这一边
+	if (!disabled) {
+		setMediaFault(mediaKey, false);
+	}
 	mediaKey = tuningKey(mediaKey);
 	if (!presetEditable(mediaKey)) {
 		return;
@@ -812,6 +842,37 @@ export function fxAutoRatioMs() {
 
 export function fxCanvasClipOn() {
 	return !!lib.config[FX_CFG.canvasClip];
+}
+
+// 同一特效最小间隔（秒）：同一条素材距上次触发不足这个秒数就直接跳过；默认 0 = 不限
+export function fxThrottleMs() {
+	const value = Number(lib.config[FX_CFG.throttle]);
+	return Number.isFinite(value) && value > 0 ? Math.min(value, 60) * 1000 : 0;
+}
+
+// 特效帧率上限：两帧之间至少隔多少 ms（0 = 不限）；只限骨骼画布
+export function fxFrameIntervalMs() {
+	const value = lib.config[FX_CFG.fpsCap];
+	const cap = value === "f60" ? 60 : value === "f45" ? 45 : value === "f30" ? 30 : 0;
+	return cap > 0 ? 1000 / cap : 0;
+}
+
+// 渲染异常自动停用（默认开）：关掉后只记警告、不停用素材
+export function fxFaultStopOn() {
+	const value = lib.config[FX_CFG.faultStop];
+	return value === undefined ? true : !!value;
+}
+
+// 渲染异常连续帧数：连续抛错几帧才熔断（默认 3，1~10）
+export function fxFaultFrames() {
+	const value = Number(lib.config[FX_CFG.faultFrames]);
+	return Number.isFinite(value) && value >= 1 && value <= 10 ? Math.round(value) : 3;
+}
+
+// 渲染异常间歇警告（默认开）：没到阈值时同一素材每分钟最多留一条警告
+export function fxFaultLooseWarnOn() {
+	const value = lib.config[FX_CFG.faultLoose];
+	return value === undefined ? true : !!value;
 }
 
 // 多块画布 / 覆盖层共用一个 rAF 调度

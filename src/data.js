@@ -352,5 +352,5 @@ export function fxLayerOf(mediaKey) {
 }
 
 // 扩展版本（改这里 + info.json 的 version，两处必须一致）
-// 1.01 = 性能优化选项；改版本号时同步 info.json 的 version
-export const FX_VERSION = "1.01";
+// 1.02 = 设置项重组 / 节流 / 渲染熔断 / 规则表；改版本号时同步 info.json 的 version
+export const FX_VERSION = "1.02";

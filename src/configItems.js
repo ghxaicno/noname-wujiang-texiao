@@ -2,6 +2,7 @@
 import { FX_CFG, fxKeepLimit } from "./settings.js";
 import { game } from "../../../noname.js";
 import { openTestPanel } from "./panel.js";
+import { toggleGroup } from "./menuCollapse.js";
 
 // —— 设置项文案样式（引擎把 name 当 innerHTML、intro 也按 HTML 插入）——
 function fxStyledName(text, color) {
@@ -21,11 +22,24 @@ function fxGroupTitle(text, color) {
 		name: `<span style="display:inline-block;padding:0 8px 0 9px;border-radius:3px;background:linear-gradient(90deg,${color || "#8b9bb0"}55,transparent 85%) !important;color:${color || "#8b9bb0"} !important;-webkit-text-fill-color:${color || "#8b9bb0"} !important;font-weight:bold;letter-spacing:1px;text-shadow:0 0 6px ${color || "#8b9bb0"}90">▍${text}</span>`,
 		clear: true,
 		nopointer: true,
+		__fxGroupTitle: true,
 		init: false,
 		onclick() {
 			return false;
 		},
 	};
+}
+
+// 可折叠的分组标题：默认收起，点标题展开 / 收起（状态记在 texfx_showAdvanced，见 src/menuCollapse.js）
+function fxGroupTitleToggle(text, color) {
+	const item = fxGroupTitle(text, color);
+	delete item.nopointer;
+	item.__fxGroupToggle = text;
+	item.onclick = function () {
+		toggleGroup(item.__fxGroupToggle);
+		return false;
+	};
+	return item;
 }
 
 function fxStyledIntro(title, lines) {
@@ -36,7 +50,7 @@ function fxStyledIntro(title, lines) {
 	return head + body;
 }
 
-export const FX_CONFIG = {
+const FX_ITEMS = {
 	// —— 安全 ——
 	分组安全: fxGroupTitle("安全", "#ffd9d9"),
 	// 放在最前面，与引擎追加的「删除此扩展」拉远距离，避免误点
@@ -61,6 +75,14 @@ export const FX_CONFIG = {
 	},
 	// —— 特效调试 ——
 	分组特效: fxGroupTitle("特效", "#fff1c0"),
+	开启: {
+		name: fxStyledName("启用特效（总开关）", "#ffd54a"),
+		init: true,
+		intro: fxStyledIntro("特效总开关（跟测试台「其它 → 特效：开/关」是同一个）", [
+			["开启（默认）", "骨骼特效 / 进度条 / 光环 / 胜利语音都正常"],
+			["关闭", "游戏内全都不播；测试台预览仍能看"],
+		]),
+	},
 	特效测试台: {
 		name: fxStyledName("特效测试台", "#ffd54a"),
 		clear: true,
@@ -83,6 +105,37 @@ export const FX_CONFIG = {
 			["用途", "素材没播时，能分清是「没触发」还是「触发了没播」"],
 		]),
 	},
+	渲染异常自动停用: {
+		name: fxStyledName("渲染异常自动停用"),
+		init: true,
+		intro: fxStyledIntro("某个特效渲染连续出错时自动停用它（默认开）", [
+			["开启（默认）", "连续抛错到阈值 → 停掉这次播放 + 停用该素材（测试台里点「已关闭」能开回来）"],
+			["关闭", "只记警告、不停用素材（播放继续，可能每帧都在报错）"],
+		]),
+	},
+	渲染异常连续帧数: {
+		name: fxStyledName("渲染异常连续帧数"),
+		init: "3",
+		input: true,
+		onblur() {
+			const value = Math.min(Math.max(Math.round(Number(this.innerHTML) || 3), 1), 10);
+			this.innerHTML = String(value);
+			game.saveConfig(FX_CFG.faultFrames, String(value));
+		},
+		intro: fxStyledIntro("连续抛错几帧才停用（默认 3）", [
+			["3（默认）", "连续 3 帧都抛错才停用；中间成功一帧就清零"],
+			["1", "错一次就停用"],
+			["范围", "1~10"],
+		]),
+	},
+	渲染异常间歇警告: {
+		name: fxStyledName("渲染异常间歇警告"),
+		init: true,
+		intro: fxStyledIntro("没到阈值时也留一条警告（默认开）", [
+			["开启（默认）", "同一素材每分钟最多一条，免得间歇出错完全静默"],
+			["关闭", "只有真到阈值停用那一下才写警告"],
+		]),
+	},
 	只播我自己的特效: {
 		name: fxStyledName("只播我自己的特效"),
 		init: false,
@@ -90,6 +143,21 @@ export const FX_CONFIG = {
 			["关闭（默认）", "谁放技能都播（AI 武将的技能也会全屏播）"],
 			["开启", "只有你自己（本地玩家）的武将触发时才播"],
 			["不受影响", "进度条 / 光环 / 手牌区龙鳞、测试台预览、胜利语音"],
+		]),
+	},
+	同一特效最小间隔: {
+		name: fxStyledName("同一特效最小间隔（秒）"),
+		init: "0",
+		input: true,
+		onblur() {
+			const value = Math.min(Math.max(Math.round(Number(this.innerHTML) || 0), 0), 60);
+			this.innerHTML = String(value);
+			game.saveConfig(FX_CFG.throttle, String(value));
+		},
+		intro: fxStyledIntro("同一条素材连续触发时，隔多久之内不再播（默认 0 = 不限）", [
+			["0（默认）", "不限，跟以前一样每次都播"],
+			["1 / 2", "同一条素材 1 / 2 秒内的后续触发直接跳过（不进队列）"],
+			["范围", "0~60；不影响测试台预览 / 进度条 / 光环 / 胜利语音"],
 		]),
 	},
 	全局不透明度: {
@@ -134,7 +202,7 @@ export const FX_CONFIG = {
 		]),
 	},
 	// —— 性能 ——
-	分组性能: fxGroupTitle("性能", "#d8f0ff"),
+	分组性能: fxGroupTitleToggle("性能", "#d8f0ff"),
 	渲染分辨率: {
 		name: fxStyledName("渲染分辨率"),
 		init: "native",
@@ -238,6 +306,20 @@ export const FX_CONFIG = {
 			["关闭（默认）", "整块画布都参与光栅化"],
 		]),
 	},
+	特效帧率上限: {
+		name: fxStyledName("特效帧率上限"),
+		init: "off",
+		item: {
+			off: "不限（默认）",
+			f60: "60",
+			f45: "45",
+			f30: "30",
+		},
+		intro: fxStyledIntro("骨骼动画每秒最多画几帧（省电用）", [
+			["不限（默认）", "跟屏幕刷新率走"],
+			["60 / 45 / 30", "到上限就跳过这一帧；只限骨骼画布，进度条 / 光环不受影响"],
+		]),
+	},
 	// —— 声音 ——
 	分组声音: fxGroupTitle("声音", "#ece7ff"),
 	静音动画音效: {
@@ -308,4 +390,99 @@ export const FX_CONFIG = {
 			["范围", "0~200"],
 		]),
 	},
+	// —— 预载与内存 ——
+	分组预载: fxGroupTitleToggle("预载与内存", "#d6f5e3"),
+	// —— 排查（高级）——
+	分组排查: fxGroupTitleToggle("排查（高级）", "#ffe0cc"),
 };
+
+// —— 设置项的分组与顺序：设置页里看到的顺序 = 下面这张表 ——
+// （上面的 FX_ITEMS 只负责定义，分组标题和先后都改这里：加/拆组只动这张表）
+const FX_CONFIG_ORDER = [
+	// 安全
+	"分组安全",
+	"锁定扩展",
+	// 特效
+	"分组特效",
+	"开启",
+	"特效测试台",
+	"只播我自己的特效",
+	"同一特效最小间隔",
+	"特效层级",
+	"全局不透明度",
+	"进度条让位",
+	// 性能
+	"分组性能",
+	"性能优化",
+	"原生性能",
+	"自适应分辨率阈值",
+	"渲染分辨率",
+	"特效帧率上限",
+	"精准画布",
+	// 预载与内存
+	"分组预载",
+	"预加载素材",
+	"贴图闲置释放",
+	"闲置时间",
+	"保留套数",
+	// 声音
+	"分组声音",
+	"静音动画音效",
+	"静音背景音",
+	"静音胜利语音",
+	"音效音量",
+	"胜利语音音量",
+	"背景音音量",
+	// 排查（高级）
+	"分组排查",
+	"记录最近触发",
+	"渲染异常自动停用",
+	"渲染异常连续帧数",
+	"渲染异常间歇警告",
+];
+
+export const FX_CONFIG = {};
+for (const key of FX_CONFIG_ORDER) {
+	if (FX_ITEMS[key]) {
+		FX_CONFIG[key] = FX_ITEMS[key];
+	}
+}
+
+// 折叠分组：可折叠标题（带 __fxGroupToggle）后面、到下一个分组标题之前的选项都打上 __fxGroup，
+// 折叠 / 展开的 DOM 处理在 src/menuCollapse.js
+let fxCollapseGroup = "";
+for (const key of FX_CONFIG_ORDER) {
+	const item = FX_ITEMS[key];
+	if (!item) {
+		continue;
+	}
+	if (item.__fxGroupTitle) {
+		fxCollapseGroup = item.__fxGroupToggle || "";
+		continue;
+	}
+	if (fxCollapseGroup) {
+		item.__fxGroup = fxCollapseGroup;
+	}
+}
+
+// —— 帮助页里的「设置项说明」：按 FX_CONFIG 的分组 / 顺序 + 每个选项的 intro 自动拼出来
+// （一份来源：以后改选项的 intro，帮助里自动跟着变）——
+export function fxSettingsHelp() {
+	const plain = (html) => String(html || "").replace(/<[^>]+>/g, "");
+	let out = "<div style='margin-top:8px;font-size:13px;font-weight:bold;color:#ffd76e'>设置项说明（按设置页的分组顺序）</div>";
+	for (const key of FX_CONFIG_ORDER) {
+		const item = FX_ITEMS[key];
+		if (!item) {
+			continue;
+		}
+		if (item.__fxGroupTitle) {
+			out += `<div style="margin:7px 0 1px;font-weight:bold;font-size:13px;color:#9ecbff">▍${plain(item.name)}</div>`;
+			continue;
+		}
+		out += `<div style="margin:4px 0 0;font-size:12px;line-height:1.55"><b>${plain(item.name)}</b></div>`;
+		if (item.intro) {
+			out += `<div style="margin:0 0 0 6px;font-size:12px;line-height:1.5;opacity:0.92">${item.intro}</div>`;
+		}
+	}
+	return out;
+}

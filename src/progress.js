@@ -273,13 +273,35 @@ function cardBox(me) {
 //   smc 26×230 → x 2..25 / y 0..230；caomao 480×1014 → 剑（bg 贴 162,167 的 157×680）实体 165..316 / 167..842
 // ox0 = 含发光的外沿（alpha>20）——镜像时贴卡片那一侧用实体 x0 对齐，另一侧（朝手牌区）
 // 给手牌区让位时得算到发光外沿，不然光晕会盖到第一张手牌上（神马超「右边出去一点点」就是这个）
-const BAR_CONTENT = {
-	weiyan: { fw: 47, fh: 230, x0: 8, x1: 40, y0: 7, y1: 223, ox0: 6 },
-	smc: { fw: 26, fh: 230, x0: 2, x1: 25, y0: 0, y1: 230, ox0: 1 },
+// —— B2：三根进度条的配置表（数据都在这里，其余都是共用的）——
+// 新加一根条：在这里加一条（key / numKey / mediaKey / 素材实体边界），再在 drawFrame 里加它的绘制分支。
+// 锚点适配、进度条让位、测试台预览、调参（尺寸/位置/比例/层级/镜像）、开关、数字位置都自动跟上。
+// fw/fh = 整图大小；x0..x1 / y0..y1 = 实体边界（alpha>=128 的 bbox）；ox0 = 含发光的外沿（镜像让位时算到它）
+export const BAR_TABLE = {
+	weiyan: { key: "prog_weiyan", numKey: "", mediaKey: "wy_kuanggu_jdt", fw: 47, fh: 230, x0: 8, x1: 40, y0: 7, y1: 223, ox0: 6 },
+	smc: { key: "prog_smc", numKey: "prog_num_smc", mediaKey: "smc_jimie_bar", fw: 26, fh: 230, x0: 2, x1: 25, y0: 0, y1: 230, ox0: 1 },
 	// caomao 的 ox0 按**含四个技能按钮**算：按钮原大小占合成坐标 [82..190]（宽 108 → 左缘 82）
 	// 镜像（让位）时它翻到右边 → 手牌区让位得把按钮也算进去，不然牌会贴住按钮
-	caomao: { fw: CM_W, fh: CM_H, x0: 165, x1: 316, y0: 167, y1: 842, ox0: 82 },
+	caomao: { key: "prog_caomao", numKey: "prog_num_caomao", mediaKey: "", fw: CM_W, fh: CM_H, x0: 165, x1: 316, y0: 167, y1: 842, ox0: 82 },
 };
+
+// 进度条的调参伪键（prog_smc / prog_weiyan / prog_caomao）
+export function barKey(type) {
+	return (BAR_TABLE[type] && BAR_TABLE[type].key) || "";
+}
+
+// 锚在进度条上的 spine 素材 → 对应哪一条进度条（碎裂 / 寂灭光柱 用）
+export function barTypeOfMedia(mediaKey) {
+	if (!mediaKey) {
+		return null;
+	}
+	for (const type of Object.keys(BAR_TABLE)) {
+		if (BAR_TABLE[type].mediaKey === mediaKey) {
+			return type;
+		}
+	}
+	return null;
+}
 // 「进度条让位」：要不要装（条现在到底在不在） + 该让多少（条现在实际占的位置）
 //   · 条不显示 → on:false（手牌区还原）：不是那三位 / 势魏延忠傲已达成或失败 / 该条被测试台「开关」关掉 /
 //     特效总开关或动画关掉 / 阵亡
@@ -300,7 +322,7 @@ export function progressHandShift() {
 	if (state.type === "weiyan" && (me.awakenedSkills || []).includes("potzhongao")) {
 		return off;
 	}
-	const key = state.type === "smc" ? "prog_smc" : state.type === "weiyan" ? "prog_weiyan" : "prog_caomao";
+	const key = barKey(state.type);
 	if (isMediaDisabled(key)) {
 		return off;
 	}
@@ -313,7 +335,7 @@ export function progressHandShift() {
 		return off;
 	}
 	const box = applyTuning(base, key);
-	const c = BAR_CONTENT[state.type];
+	const c = BAR_TABLE[state.type];
 	// 曹髦：四个按钮的尺寸 / 位置都可调（prog_cm_btn）→ 让位宽度也得跟着按钮走
 	// （按钮偏移在镜像时取反，所以让位这头要把符号算对，不然按钮往右一调就压到手牌）
 	let ox0 = c.ox0;
@@ -348,7 +370,7 @@ function anchorOfRaw(me, type) {
 	}
 	const handEl = ui && ui.handcards1Container ? ui.handcards1Container : ui && ui.me;
 	const hand = handEl ? layoutBox(handEl) : null;
-	const c = BAR_CONTENT[type];
+	const c = BAR_TABLE[type];
 	const contentH = c.y1 - c.y0;
 	// 让「可见部分」高度 = 卡片高 → 反推含透明边的整图该画多大
 	// 让位开没开**只看设置**（不再看缝隙够不够宽）：CSS 生效有一拍延迟，用缝隙判断会让条
@@ -659,8 +681,6 @@ function applyTuning(box, progKey) {
 	}
 	return { x, y, w, h, mirror: box.mirror };
 }
-// 锚在进度条上的 spine 素材 → 对应哪一条进度条
-const BAR_TYPE_OF_MEDIA = { smc_jimie_bar: "smc", wy_kuanggu_jdt: "weiyan" };
 // 给 spine 的 "progressBar" 锚点用：进度条当前那块位置（布局坐标；条隐藏了也照算，失败动画还要用）
 // 已经叠上了测试台的参数（尺寸/比例/位置）→ 碎裂、寂灭光柱会跟着进度条一起动
 export function progressBarBox(mediaKey) {
@@ -675,7 +695,7 @@ export function progressBarBox(mediaKey) {
 				if (mediaKey && PROGRESS_FOLLOW_KEYS[mediaKey]) {
 					return box;
 				}
-				const key = state.type === "smc" ? "prog_smc" : state.type === "weiyan" ? "prog_weiyan" : "prog_caomao";
+				const key = barKey(state.type);
 				return applyTuning(box, key);
 			}
 		}
@@ -685,7 +705,7 @@ export function progressBarBox(mediaKey) {
 	if (previewType) {
 		return previewBox(previewType);
 	}
-	const type = BAR_TYPE_OF_MEDIA[mediaKey];
+	const type = barTypeOfMedia(mediaKey);
 	if (type) {
 		return previewBox(type);
 	}
@@ -714,7 +734,8 @@ function previewBox(type) {
 	const W = (isBrowser && window.innerWidth) || 800;
 	const H = (isBrowser && window.innerHeight) || 600;
 	const h = Math.max(60, Math.round(H * 0.6));
-	const aspect = type === "weiyan" ? 47 / 230 : type === "smc" ? 26 / 230 : CM_W / CM_H;
+	const bar = BAR_TABLE[type] || BAR_TABLE.caomao;
+	const aspect = bar.fw / bar.fh;
 	const w = Math.max(10, Math.round(h * aspect));
 	// 预览条也跟着「进度条让位」设置镜像：开着就跟游戏里一样是翻过来的那个朝向
 	return { x: Math.round(W / 2 - w / 2), y: Math.round(H / 2 - h / 2), w, h, mirror: !!fxHandShiftEnabled() };
@@ -722,11 +743,11 @@ function previewBox(type) {
 
 // 进度条那块覆盖层的 z-index（给 spine 用：锚在进度条上的碎裂 / 寂灭光柱 要比条高一级）
 export function progressBarZ(mediaKey) {
-	const type = BAR_TYPE_OF_MEDIA[mediaKey];
+	const type = barTypeOfMedia(mediaKey);
 	if (!type) {
 		return null;
 	}
-	const ov = layerOverride("prog_" + type);
+	const ov = layerOverride(barKey(type));
 	if (ov !== null && ov !== undefined && Number.isFinite(Number(ov))) {
 		return Number(ov);
 	}
@@ -801,7 +822,7 @@ function drawFrame(now) {
 		}
 	}
 	// 测试台里的「进度条」伪素材键：尺寸 / 比例 / 位置 / 开关（跟 spine 素材同一张参数表）
-	const progKey = state.type === "smc" ? "prog_smc" : state.type === "weiyan" ? "prog_weiyan" : "prog_caomao";
+	const progKey = barKey(state.type);
 	if (isMediaDisabled(progKey)) {
 		clearOverlay();
 		return false;
@@ -864,14 +885,14 @@ function drawFrame(now) {
 	if (state.type === "smc") {
 		// 26×230 坐标系：字形底 20.6、字高 8 → 顶边 12.6
 		const k = h / 230;
-		drawCountDigits(String(state.count), "prog_num_smc", x + w / 2, y + 12.6 * k, Math.max(8, Math.round(8 * k)), w, h, mirror);
+		drawCountDigits(String(state.count), BAR_TABLE.smc.numKey, x + w / 2, y + 12.6 * k, Math.max(8, Math.round(8 * k)), w, h, mirror);
 	} else if (state.type === "caomao") {
 		// 数字基准 = 能量条（剑身）中线 **231**（nengliang 含 +16 偏移后 x 180..282）
 		// 镜像（让位）时它也翻到 480−231 = 249 —— 之前写死 240（对称中心）→ 让位后相对剑身就偏了
 		// 480×1014 坐标里 top ≈ 198、字高 ≈ 46
 		const k = h / CM_H;
 		const cxComp = mirror ? CM_W - 231 : 231;
-		drawCountDigits(String(state.count), "prog_num_caomao", x + (cxComp * w) / CM_W, y + 198 * k, Math.max(9, Math.round(46 * k)), w, h, mirror);
+		drawCountDigits(String(state.count), BAR_TABLE.caomao.numKey, x + (cxComp * w) / CM_W, y + 198 * k, Math.max(9, Math.round(46 * k)), w, h, mirror);
 	}
 	if (fxPerfOn()) {
 		overlayLastDirty = overlayDirty;
