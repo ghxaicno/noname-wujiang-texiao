@@ -1,8 +1,9 @@
 // 曹髦「向死存魏」光环图标：决进发动后（awakenedSkills 含 mbjuejin）在本人武将牌上方挂一个小图标
 // 点一下弹说明气泡（照手杀：半透明黑底 + 白字）。纯展示，不动游戏逻辑。
-import { game } from "../../../noname.js";
+import { game, _status } from "../../../noname.js";
 import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, effectiveOffset, effectiveAspect, isMediaDisabled, layerOverride } from "./settings.js";
 import { FX_IMAGE } from "./data.js";
+import { recordFxVideoOp } from "./media.js";
 
 const HALO_CHAR = "mb_caomao";
 const HALO_SKILL = "mbjuejin";
@@ -20,6 +21,20 @@ let haloPreviewOn = false;
 // player → { icon, tip }
 const haloNodes = new Map();
 let haloTimer = null;
+
+// 录像回放：光环的挂 / 撤靠录制时记的事件驱动（skill 视频 op → tex_fx_video → halo；回放里 awakenedSkills 不在）
+let haloReplayOn = false;
+
+function recordHalo(on) {
+	recordFxVideoOp("halo", null, [!!on]);
+}
+
+export function setHaloReplay(on) {
+	haloReplayOn = !!on;
+	try {
+		haloTick();
+	} catch (error) {}
+}
 
 function haloWanted(player) {
 	if (!player) {
@@ -156,7 +171,22 @@ function haloTick() {
 		return;
 	}
 	try {
+		// 录像回放：条件判不出来（awakenedSkills 没进录像）——只照录下的开/关事件挂/撤；回放结束撤掉
+		if (_status && _status.video) {
+			if (_status.over || !haloReplayOn) {
+				for (const player of Array.from(haloNodes.keys())) {
+					removeNode(player);
+				}
+				return;
+			}
+			const meV = game && game.me;
+			if (meV) {
+				placeNode(meV, haloNodes.get(meV) || makeNode(meV));
+			}
+			return;
+		}
 		if (!fxFxEnabled()) {
+			if (haloNodes.size) recordHalo(false);
 			haloClear();
 			return;
 		}
@@ -167,18 +197,23 @@ function haloTick() {
 		}
 		// 测试台「开关」把这个光环关了 → 游戏内不显示
 		if (isMediaDisabled(HALO_KEY)) {
+			if (haloNodes.size) recordHalo(false);
 			haloClear();
 			return;
 		}
 		// **只有本地玩家自己的武将牌上方显示**（别的玩家头上不显示、不算场上效果）
 		const me = game && game.me;
 		if (!me || !haloWanted(me)) {
+			if (haloNodes.size) recordHalo(false);
 			for (const player of Array.from(haloNodes.keys())) {
 				removeNode(player);
 			}
 			return;
 		}
 		// 单槽位：只画本地玩家头上这一个（死了也留着），其他人的都撤掉
+		if (!haloNodes.has(me)) {
+			recordHalo(true);
+		}
 		placeNode(me, haloNodes.get(me) || makeNode(me));
 		for (const player of Array.from(haloNodes.keys())) {
 			if (player !== me) {

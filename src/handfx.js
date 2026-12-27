@@ -1,13 +1,18 @@
-// 武将特效 · 常驻轮询（500ms）：势赵云手牌区龙鳞 / 框粒子；手杀神马超·霆威定格单帧（按条件挂/撤循环层，两块画布都找）
-import { game } from "../../../noname.js";
+// 武将特效 · 常驻轮询（600ms）：势赵云手牌区龙鳞 / 框粒子；手杀神马超·霆威定格单帧（按条件挂/撤循环层，两块画布都找）
+// 这个 600ms 心跳也兼着调 wuyiIcon.js 的 refreshWuyiIconNow()（武翊徽记不再自己开定时器），以及回放退出时的兜底清理
+import { game, _status } from "../../../noname.js";
 import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, isMediaDisabled } from "./settings.js";
 import { fxPlayers, fxPlayerFor } from "./spine.js";
 import { FX_SMC_FULL } from "./data.js";
+import { recordFxVideoOp } from "./media.js";
+import { setHaloReplay } from "./halo.js";
+import { setSmcLockedReplay, setBarActiveReplay } from "./progress.js";
+import { refreshWuyiIconNow, setWuyiLevelReplay } from "./wuyiIcon.js";
 
-// 占位武将：微增强包 的 势赵云（本体更新后换这里）
-const HAND_CHAR = "weiz_shizhaoyun";
-// 武翊记录的「已用基本牌名」存在 player.storage.weiz_wuyi（数组）
-const HAND_STORAGE = "weiz_wuyi";
+// 本体版势赵云（武翊 potwuyi）
+const HAND_CHAR = "pot_zhaoyun";
+// 武翊记录的「已用基本牌名」存在 player.storage.potwuyi（数组）
+const HAND_STORAGE = "potwuyi";
 // 集齐 4 个基本牌名才挂手牌区特效
 const HAND_NEED = 4;
 const HAND_MEDIA = "szy_hand";
@@ -91,6 +96,46 @@ function dropNodes(mediaKey) {
 	}
 }
 
+// 录像：把常驻层的「挂 / 撤」记成一条视频操作（回放里不重跑条件判断，照这份记录挂/撤）
+function recordLayer(mediaKey, on, anchorPlayer) {
+	const anchorPos = anchorPlayer && anchorPlayer.dataset && anchorPlayer.dataset.position ? String(anchorPlayer.dataset.position) : "";
+	recordFxVideoOp("layer", anchorPlayer, [mediaKey, !!on, anchorPos]);
+}
+
+// 撤掉某层并记一条 off（有节点才记，避免每个 tick 重复）
+function dropLayer(mediaKey) {
+	if (nodesOfKey(mediaKey).length) {
+		recordLayer(mediaKey, false);
+	}
+	dropNodes(mediaKey);
+}
+
+let videoStopped = false;
+let lastVideoMode = false;
+
+// 回放退出 / 被切走（_status.video 由 true → false，没走到 _status.over 的情况也兜住）：
+// 停掉残留的 spine 节点（循环层会让渲染 rAF 一直转）+ 把各模块的回放标志复位
+function cleanupAfterVideo() {
+	videoStopped = false;
+	for (const player of fxPlayers) {
+		try {
+			player.stop();
+		} catch (error) {}
+	}
+	try {
+		setHaloReplay(false);
+	} catch (error) {}
+	try {
+		setSmcLockedReplay(false);
+		setBarActiveReplay("smc", true);
+		setBarActiveReplay("weiyan", true);
+		setBarActiveReplay("caomao", true);
+	} catch (error) {}
+	try {
+		setWuyiLevelReplay(0);
+	} catch (error) {}
+}
+
 // 势周瑜该显示哪张雄姿字：发动雄姿选「保留选项一」→ 火（红）；「保留选项二」→ 水（蓝）；
 // 不是势周瑜 / 已阵亡 → null（字要撤掉）
 function xiongziMediaKey(player) {
@@ -146,6 +191,31 @@ function handTick() {
 	if (!isBrowser) {
 		return;
 	}
+	// 回放退出 / 被切走：兜底清一次（正常结束走 _status.over 那支，这里管没走到的）
+	const inVideo = !!(_status && _status.video);
+	if (lastVideoMode && !inVideo) {
+		cleanupAfterVideo();
+	}
+	lastVideoMode = inVideo;
+	// 势赵云武翊徽记跟这个 600ms 心跳一起刷（它自己不再开 setInterval）
+	refreshWuyiIconNow();
+	// 录像回放：条件判断靠不上（不跑技能、没存档状态）——回放里只按录下的开/关事件播，这里不挂也不撤
+	// （回放结束 _status.over 后把常驻层停一次，别留在画面上）
+	if (inVideo) {
+		if (_status.over && !videoStopped) {
+			videoStopped = true;
+			// 回放结束：只撤常驻循环层（光柱 / 龙鳞 / 框粒子 / 艺术字），一次性动画（寂灭大招等）让它放完
+			for (const player of fxPlayers) {
+				for (const node of player.nodes || []) {
+					if (node && node.conf && node.conf.loop && node.skeleton) {
+						node.skeleton.fxDone = true;
+					}
+				}
+			}
+		}
+		return;
+	}
+	videoStopped = false;
 	const enabled = fxFxEnabled() && fxAnimationAllowed();
 	const me = game.me;
 	const ready = handCondition();
@@ -153,14 +223,15 @@ function handTick() {
 	if (enabled && !isMediaDisabled(HAND_MEDIA) && ready) {
 		if (!handPlaying()) {
 			fxPlayerFor(HAND_MEDIA).play(HAND_MEDIA, false, true);
+			recordLayer(HAND_MEDIA, true);
 		}
 	} else {
-		dropNodes(HAND_MEDIA);
+		dropLayer(HAND_MEDIA);
 	}
 	// —— 框粒子（击杀后常驻）：本地玩家不再满足条件（换局 / 无 4 牌名 / 阵亡）就撤掉 ——
 	const keepParticle = enabled && me && ready && !(typeof me.isDead === "function" && me.isDead());
 	if (!keepParticle) {
-		dropNodes(FRAME_MEDIA);
+		dropLayer(FRAME_MEDIA);
 	}
 	// —— 霆威·定格单帧：目标还被横置（铁索连环）就浮在他将面上；解链 / 阵亡 / 停用就撤 ——
 	const holdNodes = nodesOfKey(HOLD_MEDIA);
@@ -172,17 +243,16 @@ function handTick() {
 		!(typeof holdTarget.isDead === "function" && holdTarget.isDead());
 	if (!holdAlive) {
 		holdTarget = null;
-		if (holdNodes.length) {
-			dropNodes(HOLD_MEDIA);
-		}
+		dropLayer(HOLD_MEDIA);
 	} else if (Date.now() - holdSince >= 800) {
 		// play1（1 秒）快播完时把定格接上（重叠一点比空一段好）；目标换了 / 锚点不对就重挂
 		const same = holdNodes.length && holdNodes[0].anchorPlayer === holdTarget;
 		if (!same) {
 			if (holdNodes.length) {
-				dropNodes(HOLD_MEDIA);
+				dropLayer(HOLD_MEDIA);
 			} else {
 				fxPlayerFor(HOLD_MEDIA).play(HOLD_MEDIA, false, true, holdTarget);
+				recordLayer(HOLD_MEDIA, true, holdTarget);
 			}
 		}
 	}
@@ -192,15 +262,16 @@ function handTick() {
 	if (xiongziWanted) {
 		for (const key of XZ_KEYS) {
 			if (key !== xiongziWanted) {
-				dropNodes(key);
+				dropLayer(key);
 			}
 		}
 		if (!nodesOfKey(xiongziWanted).length) {
 			fxPlayerFor(xiongziWanted).play(xiongziWanted, false, true);
+			recordLayer(xiongziWanted, true);
 		}
 	} else {
 		for (const key of XZ_KEYS) {
-			dropNodes(key);
+			dropLayer(key);
 		}
 	}
 	// —— 势魏延「狂骨」艺术字：忠傲使命成功后先播显现段，播到 3.8 秒再接常驻循环 ——
@@ -218,16 +289,18 @@ function handTick() {
 			if (!bannerUp && Date.now() - kuangguReadyAt >= KGG_BANNER_MS) {
 				kuangguSince = Date.now();
 				fxPlayerFor(KGG_MEDIA_IN).play(KGG_MEDIA_IN, false, true);
+				recordLayer(KGG_MEDIA_IN, true);
 			}
 		} else if (Date.now() - kuangguSince >= KGG_INTRO_MS) {
 			// 显现段播完（或快播完）→ 接常驻循环；没起来就下一跳接着试
 			fxPlayerFor(KGG_MEDIA_HOLD).play(KGG_MEDIA_HOLD, false, true);
+			recordLayer(KGG_MEDIA_HOLD, true);
 		}
 	} else {
 		kuangguReadyAt = 0;
 		kuangguSince = 0;
-		dropNodes(KGG_MEDIA_IN);
-		dropNodes(KGG_MEDIA_HOLD);
+		dropLayer(KGG_MEDIA_IN);
+		dropLayer(KGG_MEDIA_HOLD);
 	}
 	// —— 手杀神马超：寂灭光柱（本机是神马超且没阵亡就一直播，跟着进度条位置跑）——
 	const smcNames = me ? [me.name, me.name1, me.name2] : [];
@@ -239,9 +312,10 @@ function handTick() {
 	if (smcBarOn && !isMediaDisabled(SMC_JIMIE_BAR)) {
 		if (!nodesOfKey(SMC_JIMIE_BAR).length) {
 			fxPlayerFor(SMC_JIMIE_BAR).play(SMC_JIMIE_BAR, false, true);
+			recordLayer(SMC_JIMIE_BAR, true);
 		}
 	} else {
-		dropNodes(SMC_JIMIE_BAR);
+		dropLayer(SMC_JIMIE_BAR);
 	}
 }
 
@@ -255,7 +329,7 @@ export function startHandFxWatcher() {
 		} catch (error) {
 			fxWarn("手牌区特效刷新失败：", error);
 		}
-	}, 2000);
+	}, 600);
 	try {
 		handTick();
 	} catch (error) {

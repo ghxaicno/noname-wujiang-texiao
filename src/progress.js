@@ -3,8 +3,9 @@
 //   · 势魏延 pot_weiyan：壮誓双列（左 potzhuangshi_directHit / 右 potzhuangshi_limit，一格一点、5 格封顶）
 //   · 手杀曹髦 mb_caomao：潜龙道心剑形条（mbqianlong 20..99，按 25/50/75/99 刻度裁能量层，跨档闪光，99 金光）
 // 画法照 素材\01_交付\进度条_无名杀显示方案.md；用独立的 2D canvas，不进 Spine 播放队列。
-import { lib, game, ui } from "../../../noname.js";
+import { lib, game, ui, _status } from "../../../noname.js";
 import { FX_ROOT, FX_SMC_FULL } from "./data.js";
+import { recordFxVideoOp } from "./media.js";
 import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, fxHandShiftEnabled, resolvedZIndex, fxPixelRatioCap, layoutBox, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, PROGRESS_FOLLOW_KEYS, fxPerfOn, fxNativePerfOn, fxSharedAdd, fxSharedRemove } from "./settings.js";
 
 const PROGRESS_DIR = `${FX_ROOT}/image/progress/`;
@@ -31,6 +32,37 @@ let progressViewW = 0;
 let progressViewH = 0;
 let progressResizeObserver = null;
 let lastOverlayDrawAt = 0;
+// 录像回放：神马超进度条的「带锁版」（awakenedSkills 含 jimie）——回放里 awakenedSkills 没恢复，
+// 靠录制时的开/关事件还原（skill 视频 op → tex_fx_video → smcLocked）
+let smcLockedReplay = false;
+let lastSmcLocked = null;
+
+export function setSmcLockedReplay(on) {
+	smcLockedReplay = !!on;
+}
+
+// 录像回放：三根进度条的「该不该显示」看 hasSkill（tingwei / potzhuangshi / mbqianlong）——
+// 回放里技能是初始的（被换掉 / 失去技能判不出来）→ 录制时记开/关事件（skill 视频 op → tex_fx_video → barActive），回放用录下的值
+const barActiveReplay = { smc: null, weiyan: null, caomao: null };
+const lastBarActive = { smc: null, weiyan: null, caomao: null };
+
+export function setBarActiveReplay(type, on) {
+	if (type in barActiveReplay) {
+		barActiveReplay[type] = !!on;
+	}
+}
+
+function barActiveCheck(type, hasSkillNow) {
+	if (_status && _status.video) {
+		return barActiveReplay[type] !== false;
+	}
+	const active = !!hasSkillNow;
+	if (lastBarActive[type] !== active) {
+		lastBarActive[type] = active;
+		recordFxVideoOp("barActive", null, [type, active]);
+	}
+	return active;
+}
 // 原生性能：只清上一帧画过的区域（不再整屏 clearRect）
 let overlayDirty = null;
 let overlayLastDirty = null;
@@ -239,20 +271,29 @@ function readState(me) {
 	// 失去对应技能了（换将 / 被拑技能 / 使命失败换技能…）→ 进度条也跟着消失
 	const hasSkill = (id) => (typeof me.hasSkill === "function" ? me.hasSkill(id) : true);
 	if (has("mb_shen_machao")) {
-		if (!hasSkill("tingwei")) {
+		if (!barActiveCheck("smc", hasSkill("tingwei"))) {
 			return null;
 		}
 		const awakened = me.awakenedSkills || [];
-		return { type: "smc", count: me.countMark("tingwei"), locked: awakened.includes("jimie") };
+		const lockedNow = awakened.includes("jimie");
+		// 回放里 awakenedSkills 不在 → 用录下的值
+		if (_status && _status.video) {
+			return { type: "smc", count: me.countMark("tingwei"), locked: smcLockedReplay };
+		}
+		if (lastSmcLocked !== lockedNow) {
+			lastSmcLocked = lockedNow;
+			recordFxVideoOp("smcLocked", null, [lockedNow]);
+		}
+		return { type: "smc", count: me.countMark("tingwei"), locked: lockedNow };
 	}
 	if (has("pot_weiyan")) {
-		if (!hasSkill("potzhuangshi")) {
+		if (!barActiveCheck("weiyan", hasSkill("potzhuangshi"))) {
 			return null;
 		}
 		return { type: "weiyan", left: me.countMark("potzhuangshi_directHit"), right: me.countMark("potzhuangshi_limit") };
 	}
 	if (has("mb_caomao")) {
-		if (!hasSkill("mbqianlong")) {
+		if (!barActiveCheck("caomao", hasSkill("mbqianlong"))) {
 			return null;
 		}
 		return { type: "caomao", count: me.countMark("mbqianlong") };

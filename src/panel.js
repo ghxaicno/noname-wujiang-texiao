@@ -1,12 +1,13 @@
 // 武将特效 · 特效测试台（自建面板：调参 尺寸/位置/比例/层级/镜像 + 其它 开关/音频/暂停/胜利 九模式 + 武将分组/搜索/分页 + 六套预设 + 导出导入/全部重置）
 import { lib, game } from "../../../noname.js";
-import { FX_VERSION, FX_Z_PRESETS, FX_MEDIA, FX_VICTORY, FX_MEDIA_GROUPS, FX_HALO_KEYS } from "./data.js";
+import { FX_VERSION, FX_Z_PRESETS, FX_MEDIA, FX_VICTORY, FX_MEDIA_GROUPS, FX_HALO_KEYS, FX_WUYI_KEYS } from "./data.js";
 import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, clearAllMediaFaults, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn } from "./settings.js";
 import { spinePlayer, fxPlayers, fxPlayerFor, fxFrameStats, fxSetPanelOpen } from "./spine.js";
 import { fxLabel, fxOrderedKeys, playFxLocal, assetFingerprint, fxComputeFingerprint, fxEngineVersion, PROGRESS_KEYS } from "./media.js";
 import { playVictoryVoice, stopVictoryVoice } from "./victory.js";
 import { showProgressPreview, hideProgressPreview, progressAnchorMirrored } from "./progress.js";
 import { showHaloPreview, hideHaloPreview } from "./halo.js";
+import { showWuyiPreview, hideWuyiPreview } from "./wuyiIcon.js";
 import { startBgm, stopBgm, resolveAudioSrc } from "./audio.js";
 
 // 锚点显示名（测试台行名后面带）：位置参数的含义跟着锚点走（全屏 / 将面框 / 手牌区 / 将面角 / 角色 / 进度条）
@@ -358,6 +359,7 @@ export function openTestPanel() {
 		stopVictoryVoice();
 		hideProgressPreview();
 		hideHaloPreview();
+		hideWuyiPreview();
 	}, "float:left;padding:2px 10px;font-size:12px"));
 	// 对局内一键开关：只影响规则触发（测试台预览不受影响）
 	const toggleBtn = makeSpan("", () => {
@@ -1000,12 +1002,23 @@ export function openTestPanel() {
 		// 光环是 DOM 图标（不是骨骼动画）→ 用 halo.js 的预览把它挂出来
 		if (FX_HALO_KEYS.includes(key)) {
 			hideProgressPreview();
+			hideWuyiPreview();
 			anchorFrameKey = "";
 			hideAnchorFrame();
 			showHaloPreview();
 			return;
 		}
+		// 武翊阶段徽记也是 DOM 图标 → 用 wuyiIcon.js 的预览（显示「肆」）
+		if (FX_WUYI_KEYS.includes(key)) {
+			hideProgressPreview();
+			hideHaloPreview();
+			anchorFrameKey = "";
+			hideAnchorFrame();
+			showWuyiPreview();
+			return;
+		}
 		hideHaloPreview();
+		hideWuyiPreview();
 		// 进度条不是骨骼动画（2D 覆盖层）→ 用 progress.js 的预览把条画出来（示例数值）
 		if (PROGRESS_KEYS.includes(key)) {
 			// 含两个「数字」键（prog_num_smc / prog_num_caomao）→ 同样按对应武将的条预览
@@ -1076,6 +1089,7 @@ export function openTestPanel() {
 	const stopPreview = () => {
 		hideProgressPreview();
 		hideHaloPreview();
+		hideWuyiPreview();
 		if (previewTimer !== null) {
 			clearInterval(previewTimer);
 			previewTimer = null;
@@ -1630,6 +1644,7 @@ export function openTestPanel() {
 		anchorFrameOn = false;
 		hideAnchorFrame();
 		hideHaloPreview();
+		hideWuyiPreview();
 		dragOrigin = null;
 		clearInterval(statusTimer);
 		window.removeEventListener("keydown", onPanelKeyDown);

@@ -119,7 +119,7 @@ export const FX_MEDIA = {
 	tsj_banner3: { type: "spine", dir: "势太史慈_振锋", action: "play4", skelType: "json", fit: "width", scale: 1, duration: 2100, disableMask: false },
 	tsj_banner4: { type: "spine", dir: "势太史慈_振锋", action: "play5", skelType: "json", fit: "width", scale: 1, duration: 2130, disableMask: false },
 
-	// —— 势赵云（手杀素材；武将占位用 微增强包 的 weiz_shizhaoyun）——
+	// —— 势赵云（手杀素材；本体 pot_zhaoyun，武翊 potwuyi / 摧锋 potcuifeng）——
 	// 手牌区龙鳞：flipbook 逐帧换图，循环播（条件写在 src/handfx.js：武翊集齐 4 个基本牌名）
 	// anchor: "hand" → 按手牌区元素的屏幕矩形自适应（每帧现取，不缓存）
 	szy_hand: { type: "spine", dir: "势赵云_手牌区", action: "play", skelType: "skel", fit: "cover", scale: 1, duration: 0, loop: true, anchor: "hand", disableMask: false },
@@ -128,7 +128,7 @@ export const FX_MEDIA = {
 	szy_leisha: { type: "spine", dir: "势赵云_雷杀", action: "play", skelType: "skel", fit: "cover", scale: 1, duration: 0, disableMask: false },
 	szy_huosha: { type: "spine", dir: "势赵云_火杀", action: "play", skelType: "skel", fit: "cover", scale: 1, duration: 0, disableMask: false },
 	szy_shan: { type: "spine", dir: "势赵云_闪", action: "play", skelType: "skel", fit: "cover", scale: 1, duration: 0, disableMask: false },
-	// 势赵云「武翊」四档：框放大（手牌数被调成 4 时）+ 框粒子（击杀后常驻）
+	// 势赵云「武翊」四档：框放大（四档摸到 4 之后那一下）+ 框粒子（击杀后常驻）
 	// 跟其他特效一样全屏播（位置/大小用测试台调）；localOnly: 只给本地玩家播
 	// allowRepeat：不去 600ms 同素材去重，每次发动都真的播
 	// anchor: "self" → 按本地玩家武将框（game.me.node.avatar）的屏幕矩形自适应
@@ -165,6 +165,13 @@ export const FX_MEDIA = {
 	// 谋关羽（sb_guanyu）：武圣横幅（出牌阶段开始时选定目标那一刻播）
 	// duration 3167 → 默认停顿 2.167s（＝动画全长），可在测试台「暂停」模式单独改
 	mgy_wusheng: { type: "spine", dir: "手杀谋关羽_武圣", action: "play", skelType: "json", fit: "width", scale: 1, duration: 3167, disableMask: false },
+
+	// 谋吕布（sb_lvbu）：无双② 的 +1 加伤吃上且没被减掉 → 敌方（受击者）受到伤害时播
+	// 结构照神马超雷杀那对：两条素材两个目录（各一套骨架）、主体带 extra、第二条 follow 跟随（位置 / 大小 / 调参全跟主体走）
+	// 播放顺序不变：play1 戟旋斩先播，到它 0.6333s 的 Bomb 事件（方天画戟劈下去那一下）才起 2 = play2 金色爆裂（1.0s）
+	// （用叠加层的 delay 0.6333s 起播）——不能同目录：同骨架会让 play2 把 play1 顶掉
+	mlb_wushuang1: { type: "spine", dir: "谋吕布_无双1", action: "play1", skelType: "skel", fit: "cover", scale: 1, duration: 933, anchor: "player", disableMask: false, extra: "mlb_wushuang2" },
+	mlb_wushuang2: { type: "spine", dir: "谋吕布_无双2", action: "play2", skelType: "skel", fit: "cover", scale: 1, duration: 0, delay: 0.6333, anchor: "player", follow: "mlb_wushuang1", disableMask: false },
 };
 
 // ===== 胜利语音表（对局胜利后按「武将 + 形态」播一条）=====
@@ -180,9 +187,10 @@ export const FX_VICTORY = [
 	{ id: "cm", label: "手杀曹髦", char: ["mb_caomao"], audio: "ext:武将特效/audio/victory/手杀曹髦_胜利.mp3" },
 	{ id: "szz_zhaoxiong", label: "玄司马昭·已发动昭凶", char: ["mb_simazhao"], when: { awaken: "mbzhaoxiong" }, audio: "ext:武将特效/audio/victory/玄司马昭_胜利_已发动昭凶.mp3" },
 	{ id: "szz_none", label: "玄司马昭·未发动昭凶", char: ["mb_simazhao"], audio: "ext:武将特效/audio/victory/玄司马昭_胜利_未发动昭凶.mp3" },
-	{ id: "weiz_szy", label: "势赵云", char: ["weiz_shizhaoyun"], audio: "ext:武将特效/audio/victory/势赵云_胜利.mp3" },
+	{ id: "weiz_szy", label: "势赵云", char: ["pot_zhaoyun"], audio: "ext:武将特效/audio/victory/势赵云_胜利.mp3" },
 	{ id: "sjw", label: "手杀神姜维", char: ["mb_shen_jiangwei"], audio: "ext:武将特效/audio/victory/手杀神姜维_胜利.mp3" },
 	{ id: "smc", label: "手杀神马超", char: ["mb_shen_machao"], audio: "ext:武将特效/audio/victory/手杀神马超_胜利.mp3" },
+	{ id: "sb_lvbu", label: "谋吕布", char: ["sb_lvbu"], audio: "ext:武将特效/audio/victory/谋吕布_胜利.mp3" },
 ];
 
 // ===== 2. 层级与规则常量 =====
@@ -242,6 +250,8 @@ export const FX_MEDIA_ORDER = [
 	"sjw_shenpei", "sjw_shenpei_mask", "sjw_huitian", "sjw_huitian_mask", "sjw_die",
 	// 谋关羽
 	"mgy_wusheng",
+	// 谋吕布
+	"mlb_wushuang1", "mlb_wushuang2",
 ];
 
 // 测试台「武将」筛选行：一个武将一组（keys 同时决定列表里的先后——按武将分组排）
@@ -258,17 +268,21 @@ export const FX_MEDIA_GROUPS = [
 	{ label: "手杀曹髦", keys: ["cm_juejin", "cm_zhenwang", "prog_caomao", "prog_num_caomao", "prog_cm_btn", "halo_cm"] },
 	{ label: "玄司马昭", keys: ["xzsz_zhaoxiong"] },
 	{ label: "势太史慈", keys: ["tsj_banner1", "tsj_banner2", "tsj_banner3", "tsj_banner4"] },
-	{ label: "势赵云", keys: ["szy_hand", "szy_sha", "szy_leisha", "szy_huosha", "szy_shan", "szy_frame_big", "szy_frame_particle"] },
+	{ label: "势赵云", keys: ["szy_hand", "szy_sha", "szy_leisha", "szy_huosha", "szy_shan", "szy_frame_big", "szy_frame_particle", "wuyi_szy"] },
 	{
 		label: "手杀神马超",
 		keys: ["smc_jimie", "smc_tingwei", "smc_tingwei_hold", "smc_huixue", "smc_leisha1", "smc_leisha2", "smc_jimie_bar", "prog_smc", "prog_num_smc"],
 	},
 	{ label: "手杀神姜维", keys: ["sjw_shenpei", "sjw_shenpei_mask", "sjw_huitian", "sjw_huitian_mask", "sjw_die"] },
 	{ label: "谋关羽", keys: ["mgy_wusheng"] },
+	{ label: "谋吕布", keys: ["mlb_wushuang1", "mlb_wushuang2"] },
 ];
 
 // 伪素材键：手杀曹髦「向死存魏」光环（DOM 图标，不是 spine 素材；只在测试台存调参，实际画在 src/halo.js）
 export const FX_HALO_KEYS = ["halo_cm"];
+
+// 伪素材键：势赵云「武翊」阶段徽记（壹/贰/叁/肆，DOM 图标；测试台存调参，实际画在 src/wuyiIcon.js）
+export const FX_WUYI_KEYS = ["wuyi_szy"];
 
 export const FX_MEDIA_LABELS = {
 	szy_enter: "势周瑜亮剑",
@@ -320,6 +334,8 @@ export const FX_MEDIA_LABELS = {
 	sjw_shenpei_mask: "神姜维神霈·金边",
 	sjw_huitian_mask: "神姜维回天·金边",
 	mgy_wusheng: "谋关羽武圣",
+	mlb_wushuang1: "谋吕布无双1",
+	mlb_wushuang2: "谋吕布无双2",
 	// —— 测试台里的「进度条」伪素材键（不是 spine 素材，只存调参；画在 src/progress.js）——
 	prog_smc: "神马超进度条",
 	prog_num_smc: "神马超进度条数字",
@@ -328,6 +344,7 @@ export const FX_MEDIA_LABELS = {
 	prog_num_caomao: "曹髦进度条数字",
 	prog_cm_btn: "曹髦进度条按钮",
 	halo_cm: "手杀曹髦光环",
+	wuyi_szy: "势赵云武翊徽记",
 };
 
 
@@ -352,5 +369,5 @@ export function fxLayerOf(mediaKey) {
 }
 
 // 扩展版本（改这里 + info.json 的 version，两处必须一致）
-// 1.02 = 设置项重组 / 节流 / 渲染熔断 / 规则表；改版本号时同步 info.json 的 version
-export const FX_VERSION = "1.02";
+// 1.10 = 录像回放特效 / 谋吕布 / 新势赵云；改版本号时同步 info.json 的 version
+export const FX_VERSION = "1.10";

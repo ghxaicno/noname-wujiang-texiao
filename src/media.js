@@ -54,7 +54,8 @@ export function playFxLocal(mediaKey, force, anchor, keepPrevious) {
 		return;
 	}
 	// 同一特效最小间隔（设置项，默认 0 = 不拦）：主素材距上次触发不足这个时间就整条跳过（叠加层一起跳）
-	if (!force) {
+	// 录像回放里不节流：回放只是照录像重演，被节流跳掉就不是录像里的样子了
+	if (!force && !(_status && _status.video)) {
 		const throttleMs = fxThrottleMs();
 		if (throttleMs > 0) {
 			const now = Date.now();
@@ -223,6 +224,7 @@ export function playEffect(mediaKey, player, anchorPlayer, keepPrevious) {
 		if (!isBrowser || !player || player !== game.me) {
 			return;
 		}
+		recordFxVideo(mediaKey, player, anchorPlayer, keepPrevious);
 		playFxLocal(mediaKey, false, anchorPlayer, keepPrevious);
 		return;
 	}
@@ -246,6 +248,31 @@ export function playEffect(mediaKey, player, anchorPlayer, keepPrevious) {
 	if (game.online && isBrowser && (!fxSelfOnly() || !triggerId || (game.me && String(game.me.playerid) === triggerId))) {
 		playFxLocal(mediaKey, false, anchorId, keepPrevious);
 	}
+	recordFxVideo(mediaKey, player, anchorPlayer, keepPrevious);
+}
+
+// 录像：回放不重跑技能（trigger 的内容不执行），特效得单独记一条视频操作。
+// 统一走引擎自带的 "skill" 视频 op（lib.skill.tex_fx_video.video 回调，注册在 extension.js）——
+// 没装 / 关了扩展的机器上 lib.skill["tex_fx_video"] 不存在 → videoContent.skill 直接跳过，
+// 不会像自定义 op 那样抛 TypeError 把回放中断。
+// addVideo 自己在 _status.video / 联机 时直接 return，不会重复记；player 会被引擎换成 dataset.position。
+export function recordFxVideoOp(kind, player, payload) {
+	if (typeof game.addVideo !== "function") {
+		return;
+	}
+	// "skill" op 要走双参形态（player 能对应上），所以没有玩家对象时拿本地玩家顶
+	const host = player || game.me || (game.players && game.players[0]);
+	if (!host || !host.dataset) {
+		return;
+	}
+	game.addVideo("skill", host, ["tex_fx_video", [kind].concat(payload || [])]);
+}
+
+function recordFxVideo(mediaKey, player, anchorPlayer, keepPrevious) {
+	const anchorPos = anchorPlayer && anchorPlayer.dataset && anchorPlayer.dataset.position ? String(anchorPlayer.dataset.position) : "";
+	// 第 4 个字段记「触发者是不是本地玩家」——回放里 playerid 变了没法比，「只播我自己的特效」靠这个字段
+	const triggerIsMe = !!(player && game.me && String(player.playerid) === String(game.me.playerid));
+	recordFxVideoOp("fx", anchorPlayer || player, [mediaKey, anchorPos, !!keepPrevious, triggerIsMe]);
 }
 
 // 播放期间让游戏停顿（与官方技能动画一致），时长取素材配置的 duration

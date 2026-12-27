@@ -1,10 +1,11 @@
 // 武将特效 · 触发规则表与规则技能生成（FX_RULES / buildRuleSkill）
-import { lib, game, _status } from "../../../noname.js";
+import { lib, game } from "../../../noname.js";
 import { FX_MEDIA, FX_WEIYAN_LOSE, FX_WEIYAN_AWAKEN, FX_WEIYAN_SKIN, FX_TSJ_SKIN_ANIM } from "./data.js";
 import { stopBgmEffect } from "./audio.js";
 import { playEffect, holdForFx } from "./media.js";
 import { setTingweiHold, refreshXiongziArt, refreshHandFxNow } from "./handfx.js";
 import { refreshHaloNow } from "./halo.js";
+import { refreshWuyiIconNow } from "./wuyiIcon.js";
 import { FX_CFG, pushTriggerLog, fxWarn, fxPerfOn, fxNativePerfOn, fxCanvasClipOn } from "./settings.js";
 import { fxFrameStats } from "./spine.js";
 
@@ -128,16 +129,16 @@ export const FX_RULES = [
 		},
 		preload: ["tsj_banner1", "tsj_banner2", "tsj_banner3", "tsj_banner4"],
 	},
-	// 势赵云「武翊」：视为使用【杀】/【闪】时播对应特效
+	// 势赵云「武翊」：视为使用【杀】/【闪】时播对应特效（本体版：pot_zhaoyun / 武翊 potwuyi）
 	// 杀、闪在 noname 里都走 useCard（standard.js：闪是 chooseToUse + type "respondShan"），所以只盯 useCard
-	// 武翊的视为牌来自 chooseButton 的 backup 技能，useCard.skill === "weiz_wuyi_use_backup"
+	// 武翊的视为牌来自子技能 potwuyi_weijing 的 chooseButton.backup，useCard.skill === "potwuyi_weijing_backup"
 	{
 		id: "tex_fx_szy_wuyi",
-		char: ["weiz_shizhaoyun"],
-		skill: "weiz_wuyi",
+		char: ["pot_zhaoyun"],
+		skill: "potwuyi_weijing",
 		point: "useCard",
 		filter: (event) => {
-			if (event.skill !== "weiz_wuyi_use_backup") {
+			if (event.skill !== "potwuyi_weijing_backup") {
 				return false;
 			}
 			const name = event.card && event.card.name;
@@ -158,44 +159,43 @@ export const FX_RULES = [
 		},
 		preload: ["szy_sha", "szy_leisha", "szy_huosha", "szy_shan"],
 	},
-	// 势赵云「武翊」四档（集齐四个基本牌名）：手牌数被调成 4 的那一下（摸牌 / 弃牌）
-	// 与微增强包的 weiz_wuyi_hand4 用同一批事件、同一套条件；发动就播（不做时间去重）；只给本地玩家播
+	// 势赵云「武翊」四档（集齐四个基本牌名）：手牌不足 4 → 摸到 4 的「摸完之后」那一下播（弃到 4 那支不播）
+	// 判定照本体 potwuyi_gaoda（那个子技能负责把手牌数调成 4）：这次 gain 发生在 potwuyi_gaoda 的 draw 里，
+	// 或武翊主技能（potwuyi）记录完第 4 个牌名后直接 drawTo(4) 那一次；getParent 找不到时返回 {}，要比 .name
 	{
 		id: "tex_fx_szy_frame_big",
-		char: ["weiz_shizhaoyun"],
-		skill: "weiz_wuyi",
-		role: "global",
-		events: ["loseAfter", "gainAfter", "equipAfter", "addJudgeAfter", "loseAsyncAfter", "addToExpansionAfter"],
-		// 反向判定：武翊四档正在调手牌时（微增强包 weiz_wuyi_hand4 的 content 会占着这个锁），
-		// 调完之后的那一下 gain / lose 就是「发动了」；不能等锁释放后再判（那时别人已经调完、手牌正好 4 张，永远不成立）
+		char: ["pot_zhaoyun"],
+		skill: "potwuyi",
+		events: ["gainAfter"],
 		filter: (event, player) => {
-			if (!_status.weiz_wuyi_hand4_lock) {
+			const used = player.storage && player.storage.potwuyi;
+			if (!Array.isArray(used) || used.length < 4) {
 				return false;
 			}
-			const used = player.storage && player.storage.weiz_wuyi;
-			if (!Array.isArray(used) || used.length < 4) {
+			if (event.player !== player) {
 				return false;
 			}
 			if (player.countCards("h") !== 4) {
 				return false;
 			}
-			if (event.name === "gain") {
-				return event.player === player;
+			const gaoda = event.getParent("potwuyi_gaoda");
+			if (gaoda && gaoda.name === "potwuyi_gaoda") {
+				return true;
 			}
-			const evt = event.getl && event.getl(player);
-			return !!(evt && evt.hs && evt.hs.length);
+			const wuyi = event.getParent("potwuyi");
+			return !!(wuyi && wuyi.name === "potwuyi");
 		},
 		media: "szy_frame_big",
 	},
 	// 势赵云「武翊」四档：杀掉一名角色后，武将框上常驻框粒子
 	{
 		id: "tex_fx_szy_frame_particle",
-		char: ["weiz_shizhaoyun"],
-		skill: "weiz_wuyi",
+		char: ["pot_zhaoyun"],
+		skill: "potwuyi",
 		role: "source",
 		point: "dieAfter",
 		filter: (event, player) => {
-			const used = player.storage && player.storage.weiz_wuyi;
+			const used = player.storage && player.storage.potwuyi;
 			return Array.isArray(used) && used.length >= 4;
 		},
 		media: "szy_frame_particle",
@@ -290,6 +290,40 @@ export const FX_RULES = [
 		filter: (event) => event.skill === "sbwusheng",
 		media: "mgy_wusheng",
 	},
+	// 谋吕布（sb_lvbu）「无双」②：+1 加伤吃上、而且没被减掉 → 敌方（受击者）受到伤害时播
+	// 分两段判定：damageBegin1 先记「伤害初始值 + 无双本回合已用次数」（firstDo 排到无双前面），
+	// damage（造成伤害时）再确认：① 无双这次真的发动了（getStat 的 sbwushuang 次数 +1）② 最终伤害 ≥ 初始 + 1（+1 没被减伤）
+	// （damage 在 damageBegin4 之后、扣血那一刻触发，num 已经算完）
+	{
+		id: "tex_fx_mlb_wushuang_mark",
+		char: ["sb_lvbu"],
+		role: "source",
+		events: ["damageBegin1"],
+		firstDo: true,
+		refresh: (trigger, player) => {
+			const stat = (player && player.getStat && player.getStat("triggerSkill")) || {};
+			trigger.__fxMlbWushuang = { num: Number(trigger.num) || 0, stat: Number(stat.sbwushuang) || 0 };
+		},
+	},
+	{
+		id: "tex_fx_mlb_wushuang",
+		char: ["sb_lvbu"],
+		role: "source",
+		events: ["damage"],
+		anchorPlayer: (event) => event.player,
+		media: "mlb_wushuang1",
+		filter: (event, player) => {
+			const rec = event && event.__fxMlbWushuang;
+			if (!rec) {
+				return false;
+			}
+			const stat = (player.getStat && player.getStat("triggerSkill")) || {};
+			if ((Number(stat.sbwushuang) || 0) <= rec.stat) {
+				return false;
+			}
+			return (Number(event.num) || 0) >= rec.num + 1;
+		},
+	},
 	// 势周瑜「炽沄 / 焚涛 / 焰洄」技能名特效：发动时在发动者武将牌正中播（不停顿）
 	// 炽沄：框架自动 log（popup 未关）→ logSkillBegin
 	{
@@ -374,7 +408,9 @@ function isCardRule(rule) {
 function fillRuleDefaults(input) {
 	const rule = Object.assign({}, input || {});
 	const cardRule = isCardRule(rule);
-	if (!cardRule && (typeof rule.skill !== "string" || !rule.skill)) {
+	// 不写 skill 也能用：卡牌规则（card / cardType / nature）或直接给 events 的规则（如谋吕布无双那两条）
+	const hasEvents = Array.isArray(rule.events) && rule.events.length > 0;
+	if (!cardRule && !hasEvents && (typeof rule.skill !== "string" || !rule.skill)) {
 		return null;
 	}
 	if (!rule.point && !(Array.isArray(rule.events) && rule.events.length)) {
@@ -599,9 +635,10 @@ export function buildRuleSkill(rule) {
 			if (typeof rule.refresh === "function") {
 				rule.refresh(trigger, player);
 			}
-			// 事件驱动：任意规则触发时顺手把光环 / 手牌区特效刷一次（省掉 2s 轮询的延迟）
+			// 事件驱动：任意规则触发时顺手把光环 / 手牌区特效 / 武翊徽记刷一次（省掉轮询的延迟）
 			refreshHaloNow();
 			refreshHandFxNow();
+			refreshWuyiIconNow();
 			if (rule.stopBgm) {
 				pushTriggerLog(triggerLogText(rule, "-", player));
 				stopBgmEffect();

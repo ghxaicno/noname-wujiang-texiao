@@ -191,6 +191,11 @@ function autoPerfTune() {
 	}
 }
 
+// 录像回放有加速 / 减速（_status.videoDuration，越小越快）：动画播速跟着缩放，不然回放加速了特效还按原速播
+function fxVideoSpeed() {
+	return _status && _status.video && typeof _status.videoDuration === "number" && _status.videoDuration > 0 ? 1 / _status.videoDuration : 1;
+}
+
 export class SpinePlayer {
 	constructor() {
 		this.canvas = null;
@@ -1020,6 +1025,9 @@ export class SpinePlayer {
 		// then：后面还要续一段，所以不算「播完就自毁」
 		skeleton.fxLoop = !!conf.loop || !!conf.then || !!conf.pingpong;
 		this.drawBounds = null;
+		// 开播前把姿势 / 附件重置回 setup：state.apply 只改当前动画管到的属性，
+		// 上一条动画（比如同骨架的 play2）留下的槽位附件会残留 → 下段动画叠着上段的图（像「变大」一帧）
+		skeleton.setToSetupPose();
 		skeleton.state.setAnimation(0, action, !!conf.loop);
 		// then：接一段后续动画。spine 的 delay 是「从本段起点算」的秒数；
 		// 排队期间 next != null，本段播完会停住末帧，不会被打回 setup pose（黑条不会中途消失）
@@ -1028,7 +1036,18 @@ export class SpinePlayer {
 		}
 		// 取这一段的时长（毫秒）：非循环用它算自动收场；循环 + loopCount 用它算「循环几次后收场」
 		const animData = skeleton.data.findAnimation(action);
-		const animSeconds = animData && animData.duration > 0 ? animData.duration : 0;
+		let animSeconds = animData && animData.duration > 0 ? animData.duration : 0;
+		// then：接在后面的那段也要算进总时长，不然 effectEndAt 到点会把续段提前掐掉。
+		// 起点有两种语义（引擎 addAnimationWith）：delay > 0 = 从本段起点算的绝对秒数；
+		// delay <= 0（缺省）= 接在本段播完之后（引擎会把本段时长加进 delay）
+		if (conf.then && conf.then.action) {
+			const thenData = skeleton.data.findAnimation(conf.then.action);
+			if (thenData && thenData.duration > 0) {
+				const thenDelay = Number(conf.then.delay) || 0;
+				const thenEnd = thenDelay > 0 ? thenDelay + thenData.duration : animSeconds + thenData.duration;
+				animSeconds = Math.max(animSeconds, thenEnd);
+			}
+		}
 		// 非循环动画播完后自动收场（循环层随主体一起结束）
 		if (!conf.loop) {
 			if (animSeconds > 0) {
@@ -1263,7 +1282,7 @@ export class SpinePlayer {
 			const cur = skeleton && skeleton.state ? skeleton.state.getCurrent(0) : null;
 			const anim = cur && cur.animation;
 			const dur = anim && anim.duration ? anim.duration : 0;
-			const playSpeed = typeof node.conf.speed === "number" && node.conf.speed > 0 ? node.conf.speed : 1;
+			const playSpeed = (typeof node.conf.speed === "number" && node.conf.speed > 0 ? node.conf.speed : 1) * fxVideoSpeed();
 			if (dur > 0 && node.elapsed < (dur * 1000) / playSpeed) {
 				return false;
 			}
@@ -1343,6 +1362,18 @@ export class SpinePlayer {
 	}
 
 	render(time) {
+		// 录像回放按了暂停（_status.paused2 / paused）：特效跟着冻住 —— 不推进动画、不重绘；
+		// 帧时间对齐到当前，effectEndAt 顺延同样时长（不然暂停会把在播动画「到点收场」掉）
+		if (_status && _status.video && (_status.paused || _status.paused2)) {
+			if (typeof time === "number") {
+				if (this.frameTime !== undefined && time > this.frameTime && this.effectEndAt) {
+					this.effectEndAt += time - this.frameTime;
+				}
+				this.frameTime = time;
+			}
+			this.scheduleNextFrame();
+			return;
+		}
 		// 特效帧率上限（设置项，默认不限）：没到间隔就跳过这一帧，只限骨骼画布
 		const gap = fxFrameIntervalMs();
 		if (gap > 0 && this._drawAt && typeof time === "number" && time - this._drawAt < gap - 1) {
@@ -1490,7 +1521,7 @@ export class SpinePlayer {
 			const bounds = skeleton.bounds;
 			const size = bounds && bounds.size;
 			const offset = (bounds && bounds.offset) || { x: 0, y: 0 };
-			const playSpeed = typeof node.conf.speed === "number" && node.conf.speed > 0 ? node.conf.speed : 1;
+			const playSpeed = (typeof node.conf.speed === "number" && node.conf.speed > 0 ? node.conf.speed : 1) * fxVideoSpeed();
 			// holdAt：播到该秒后定格，保持画面直到整段特效结束
 			const holdMs = typeof node.conf.holdAt === "number" && node.conf.holdAt > 0 ? node.conf.holdAt * 1000 : 0;
 			node.elapsed = (node.elapsed || 0) + delta;
@@ -1651,6 +1682,11 @@ export class SpinePlayer {
 			// 「player（指定角色）/ progressBar（进度条那块）」量不到时（测试台预览、/ 本地不是对应武将）→ 退回全屏，不再直接不画
 			const anchorElDone = anchorKind && anchorKind !== "screen" ? this.anchorElement(anchorKind, node) : null;
 			const anchorDeferred = (anchorKind === "player" || anchorKind === "progressBar") && !anchorElDone;
+			// 对局里锚点这帧还没量到（极少见）→ 这一帧先不画；以前会回退成全屏 → 画面上闪一下
+			// （菜单 / 测试台里没有 game.me，仍然按全屏预览）
+			if (anchorDeferred && game && game.me) {
+				continue;
+			}
 			if (anchorKind && anchorKind !== "screen" && (perfMode || fxNativePerfOn())) {
 				fxFrameStats.anchor = (anchorDeferred ? "缺" : "有") + ":" + (node.key || "") + ":" + anchorKind + (node.anchorPlayer ? "" : "(无角色)");
 			}

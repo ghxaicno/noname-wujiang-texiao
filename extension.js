@@ -12,8 +12,9 @@ import { FX_CONFIG, fxSettingsHelp } from "./src/configItems.js";
 import { installMenuCollapse, uninstallMenuCollapse } from "./src/menuCollapse.js";
 import { installVictoryHook, uninstallVictoryHook } from "./src/victory.js";
 import { startHandFxWatcher, stopHandFxWatcher } from "./src/handfx.js";
-import { startProgressWatcher, stopProgressWatcher, progressHandShift } from "./src/progress.js";
-import { startHaloWatcher, stopHaloWatcher } from "./src/halo.js";
+import { startProgressWatcher, stopProgressWatcher, progressHandShift, setSmcLockedReplay, setBarActiveReplay } from "./src/progress.js";
+import { startHaloWatcher, stopHaloWatcher, setHaloReplay } from "./src/halo.js";
+import { startWuyiIconWatcher, stopWuyiIconWatcher, setWuyiLevelReplay } from "./src/wuyiIcon.js";
 
 export const type = "extension";
 
@@ -588,6 +589,99 @@ export default function () {
 					},
 				};
 			}
+			// —— 录像回放 ——
+			// 新录像：所有特效回放都走引擎自带的 "skill" 视频 op（lib.skill.tex_fx_video.video 回调）—
+			// 没装 / 关了扩展的机器上 lib.skill["tex_fx_video"] 不存在 → videoContent.skill 直接跳过，不会报错中断回放。
+			// 老录像（1.7.202612271250 起那几版）用的是自定义 op（nnTexFx 等）→ 下面照旧注册，兼容旧录像。
+			const vcList = (a, b) => (Array.isArray(b) ? b : Array.isArray(a) ? a : null);
+			const vcBool = (a, b) => (Array.isArray(b) ? !!b[0] : !!a);
+			const fxReplay = {
+				// 一次性特效：[mediaKey, anchorPos, keepPrevious, triggerIsMe]
+				fx(list) {
+					const key = list && list[0];
+					if (!key || !FX_MEDIA[key]) {
+						return;
+					}
+					// 「只播我自己的特效」：回放里 playerid 变了没法比，用录下的 triggerIsMe
+					if (fxSelfOnly() && list[3] === false) {
+						return;
+					}
+					// anchorPos 是 dataset.position，resolveAnchorPlayer 里 game.playerMap[pos] 能取回回放的人
+					playFxLocal(key, false, list[1] || null, !!list[2]);
+				},
+				// 常驻层的挂 / 撤：[mediaKey, on, anchorPos]（on → 排队播；off → 该 key 的节点标 fxDone）
+				layer(list) {
+					const key = list && list[0];
+					if (!key || !FX_MEDIA[key]) {
+						return;
+					}
+					if (list[1]) {
+						// 回放里跟正常玩一样排队（keepPrevious = false）
+						playFxLocal(key, false, list[2] || null, false);
+						return;
+					}
+					for (const player of fxPlayers) {
+						for (const node of player.nodes || []) {
+							if (node && node.key === key && node.skeleton) {
+								node.skeleton.fxDone = true;
+							}
+						}
+					}
+				},
+				halo(list) {
+					setHaloReplay(!!list[0]);
+				},
+				smcLocked(list) {
+					setSmcLockedReplay(!!list[0]);
+				},
+				barActive(list) {
+					setBarActiveReplay(list[0], !!list[1]);
+				},
+				wuyiLevel(list) {
+					setWuyiLevelReplay(Number(list[0]) || 0);
+				},
+			};
+			try {
+				lib.skill.tex_fx_video = {
+					charlotte: true,
+					silent: true,
+					video(player, payload) {
+						try {
+							const kind = Array.isArray(payload) ? payload[0] : "";
+							const handler = fxReplay[kind];
+							if (handler) {
+								handler(payload.slice(1));
+							}
+						} catch (error) {
+							fxWarn("录像特效回放失败：", error);
+						}
+					},
+				};
+			} catch (error) {}
+			if (game.videoContent) {
+				// 旧录像的自定义 op（保留兼容）
+				game.videoContent.nnTexFx = (arg1, arg2) => {
+					const list = vcList(arg1, arg2);
+					if (list) {
+						fxReplay.fx(list);
+					}
+				};
+				game.videoContent.nnTexFxLayer = (arg1, arg2) => {
+					const list = vcList(arg1, arg2);
+					if (list) {
+						fxReplay.layer(list);
+					}
+				};
+				game.videoContent.nnTexHalo = (arg1, arg2) => fxReplay.halo([vcBool(arg1, arg2)]);
+				game.videoContent.nnTexSmcLocked = (arg1, arg2) => fxReplay.smcLocked([vcBool(arg1, arg2)]);
+				game.videoContent.nnTexBarActive = (arg1, arg2) => {
+					const list = vcList(arg1, arg2);
+					if (list) {
+						fxReplay.barActive(list);
+					}
+				};
+				game.videoContent.nnTexWuyiLevel = (arg1, arg2) => fxReplay.wuyiLevel([Array.isArray(arg2) ? arg2[0] : arg1]);
+			}
 			nnkMechanic_tex_.install();
 			// 空闲时提前把 spine 运行时 + WebGL 上下文准备好，消除首播卡顿
 			fxScheduleIdle(() => {
@@ -644,6 +738,12 @@ export default function () {
 			} catch (error) {
 				fxWarn("光环初始化失败：", error);
 			}
+			// 势赵云「武翊」阶段徽记（壹/贰/叁/肆）：本地玩家武将牌右上角
+			try {
+				startWuyiIconWatcher();
+			} catch (error) {
+				fxWarn("武翊徽记初始化失败：", error);
+			}
 			showUpdateNotice();
 			// 素材清单指纹（异步，失败不影响播放）+ 延迟检查缺失素材
 			fxComputeFingerprint();
@@ -669,6 +769,7 @@ export default function () {
 				stopHandFxWatcher();
 				stopProgressWatcher();
 				stopHaloWatcher();
+				stopWuyiIconWatcher();
 			} catch (error) {
 				fxWarn("卸载清理失败：", error);
 			}
@@ -724,10 +825,11 @@ export default function () {
 				"<div>· <b>势魏延</b>：壮誓横幅、忠傲成功 / 失败、狂骨艺术字（使命成功后常驻）、狂骨发动（成功后随机 3 选 1）、壮誓双列进度条、狂骨碎裂</div>" +
 				"<div>· <b>手杀曹髦</b>：决进、阵亡、道心剑形进度条、向死存魏光环（武将牌上方，点一下看说明）</div>" +
 				"<div>· <b>玄司马昭</b>：昭凶　· <b>势太史慈</b>：振锋四种将面横幅　· <b>谋关羽</b>：武圣横幅</div>" +
-				"<div>· <b>势赵云</b>（占位武将 weiz_shizhaoyun）：武翊【杀】三配色（普通 / 雷 / 火）、【闪】、手牌区龙鳞、框放大 / 框粒子</div>" +
+				"<div>· <b>势赵云</b>（本体 pot_zhaoyun）：武翊【杀】三配色（普通 / 雷 / 火）、【闪】、手牌区龙鳞、框放大 / 框粒子</div>" +
 				"<div>· <b>手杀神马超</b>：寂灭、霆威·铁索连环、驭雳·免伤 / 雷杀受击、霆满格·寂灭光柱</div>" +
 				"<div>· <b>手杀神姜维</b>：神霈、回天、回天死亡</div>" +
-				"<div>· <b>胜利语音</b>：对局胜利后按「武将 + 已发动形态」播一条（势周瑜 / 势魏延 / 势太史慈 / 手杀曹髦 / 玄司马昭 / 势赵云 / 手杀神马超 / 手杀神姜维）</div>" +
+				"<div>· <b>谋吕布</b>（sb_lvbu）：无双（② 的 +1 加伤吃上且没被减掉时，敌方受到伤害那一下播）</div>" +
+				"<div>· <b>胜利语音</b>：对局胜利后按「武将 + 已发动形态」播一条（势周瑜 / 势魏延 / 势太史慈 / 手杀曹髦 / 玄司马昭 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋吕布）</div>" +
 				"<div style='margin-top:6px'><b>测试台</b>：设置 → 扩展 → 武将特效 → 特效测试台（再点一次关闭）。上面两排按钮：调参〔尺寸 / 位置 / 比例 / 层级 / 镜像〕、其它〔开关 / 音频 / 暂停 / 胜利〕；下面可按武将筛选、搜索、分页，还有六套预设与配置导出 / 导入。</div>" +
 				"<div style='margin-top:6px'><b>调参怎么用</b>：点素材名试看 → 点 ± 微调（改动立刻存进当前预设）→ 想改回就点「重置」；「位置」模式还能按住锚点框拖（只有有锚点的素材，全屏的用按钮）或键盘 ←→↑↓ 微调；只有「默认」（基准）改不动，电脑版 / 手机版 / 自定义1~3 都能直接调（电脑版 / 手机版 里点【重置】是还原成内置参数）。</div>" +
 				"<div style='margin-top:6px'><b>设置项</b>（性能 / 预载与内存 / 排查（高级）三组默认收起，点分组标题展开；每项的详细说明都在本页最后「设置项说明」那一节）：锁定扩展（防误删）、分组：安全（锁定扩展）、特效（启用特效总开关、特效测试台、只播我自己的特效、同一特效最小间隔、特效层级、全局不透明度、进度条让位）、性能（性能优化、原生性能、自适应分辨率阈值、渲染分辨率、特效帧率上限、精准画布）、预载与内存（预加载素材、贴图闲置释放 + 闲置时间 / 保留套数）、声音（三个静音开关 + 音效 / 胜利语音 / 背景音音量）、排查（高级）（记录最近触发、渲染异常自动停用 / 连续帧数 / 间歇警告）。</div>" +
@@ -758,7 +860,7 @@ export default function () {
 			},
 			author: "无名",
 			version: FX_VERSION,
-			intro: "<b style='color:#ffd76e'>【素材来源】</b>三国杀移动版（版权归官方，仅限个人学习与欣赏，勿商用或二次分发）<br><b style='color:#ffd76e'>【内容】</b>给 9 位武将的技能补 Spine 骨骼演出 / 配音 / 背景音接管，另有三根手杀式进度条（只显本地玩家）<br><b style='color:#ffd76e'>【已支持】</b>势周瑜 / 势魏延 / 手杀曹髦 / 玄司马昭 / 势太史慈 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋关羽<br><b style='color:#74c0fc'>【详细说明】</b>主菜单 → 其它 → 帮助 → 「武将特效」：每位武将有哪些特效、测试台怎么用、设置项、进度条、常见问题都在那一页<br><b style='color:#adb5bd'>【适配】</b>无名杀本体 1.11.6.1",
+			intro: "<b style='color:#ffd76e'>【素材来源】</b>三国杀移动版（版权归官方，仅限个人学习与欣赏，勿商用或二次分发）<br><b style='color:#ffd76e'>【内容】</b>给 10 位武将的技能补 Spine 骨骼演出 / 配音 / 背景音接管，另有三根手杀式进度条（只显本地玩家）<br><b style='color:#ffd76e'>【已支持】</b>势周瑜 / 势魏延 / 手杀曹髦 / 玄司马昭 / 势太史慈 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋关羽 / 谋吕布<br><b style='color:#74c0fc'>【详细说明】</b>主菜单 → 其它 → 帮助 → 「武将特效」：每位武将有哪些特效、测试台怎么用、设置项、进度条、常见问题都在那一页<br><b style='color:#adb5bd'>【适配】</b>无名杀本体 1.11.6.1",
 		},
 	};
 }

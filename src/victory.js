@@ -125,18 +125,25 @@ function localWin(result, flag) {
 	return result === true || flag === true;
 }
 
-function handleOver(args) {
+// 胜负判定时该播哪条语音（含各种关闭条件）—— 录制与播放共用同一份筛选
+function victoryEntryForOver(args) {
 	if (_status && _status.video) {
-		return; // 录像回放不播语音
+		return null; // 录像回放不播语音
 	}
 	if (!localWin(args[0], args[1])) {
-		return;
+		return null;
+	}
+	if (!isBrowser || !fxFxEnabled()) {
+		return null;
+	}
+	if (lib.config[FX_CFG.muteVictory]) {
+		return null;
 	}
 	const entry = pickVictoryVoice(game.me);
-	if (!entry) {
-		return;
+	if (!entry || !entry.audio || !victoryVoiceSrc(entry)) {
+		return null;
 	}
-	playVictoryVoice(entry, false);
+	return entry;
 }
 
 export function installVictoryHook() {
@@ -145,9 +152,22 @@ export function installVictoryHook() {
 	}
 	const original = game.over;
 	const guarded = function (...args) {
+		let voice = null;
+		try {
+			voice = victoryEntryForOver(args);
+			// 录像：playAudio 必须赶在 game.over 里「保存录像（lib.video 存进 IndexedDB）」之前进 lib.video
+			// —— 原函数里是 addVideo("over") 之后马上保存，所以这里在 original 之前记
+			if (voice && typeof game.addVideo === "function") {
+				game.addVideo("playAudio", null, voice.audio);
+			}
+		} catch (error) {
+			fxWarn("胜利语音处理失败：", error);
+		}
 		const result = original.apply(this, args);
 		try {
-			handleOver(args);
+			if (voice) {
+				playVictoryVoice(voice, false);
+			}
 		} catch (error) {
 			fxWarn("胜利语音处理失败：", error);
 		}
