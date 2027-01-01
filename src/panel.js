@@ -1,7 +1,7 @@
 // 武将特效 · 特效测试台（自建面板：调参 尺寸/位置/比例/层级/镜像 + 其它 开关/音频/暂停/胜利 九模式 + 武将分组/搜索/分页 + 六套预设 + 导出导入/全部重置）
 import { lib, game } from "../../../noname.js";
 import { FX_VERSION, FX_Z_PRESETS, FX_MEDIA, FX_VICTORY, FX_MEDIA_GROUPS, FX_HALO_KEYS, FX_WUYI_KEYS } from "./data.js";
-import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, clearAllMediaFaults, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn } from "./settings.js";
+import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, saveScale, effectiveOffset, saveOffset, isMediaDisabled, setMediaDisabled, clearAllMediaFaults, isAudioOff, setAudioOff, holdOverride, saveHold, effectiveHoldSeconds, fxWarnings, FX_CFG, zIndexOverride, setZIndexOverride, resolvedZIndex, layerOverride, saveLayer, effectiveAspect, saveAspect, effectiveFlip, saveFlip, switchPreset, presetActive, isPresetLocked, presetEditable, presetResettable, resetActivePresetTables, PRESET_KEYS, PRESET_LABELS, fxTriggerLog, fxTriggerLogEnabled, fxSfxScale, fxPerfOn, fxNativePerfOn, preloadMode, fxKeepLimit, PROGRESS_FOLLOW_KEYS } from "./settings.js";
 import { spinePlayer, fxPlayers, fxPlayerFor, fxFrameStats, fxSetPanelOpen } from "./spine.js";
 import { fxLabel, fxOrderedKeys, playFxLocal, assetFingerprint, fxComputeFingerprint, fxEngineVersion, PROGRESS_KEYS } from "./media.js";
 import { playVictoryVoice, stopVictoryVoice } from "./victory.js";
@@ -9,6 +9,7 @@ import { showProgressPreview, hideProgressPreview, progressAnchorMirrored } from
 import { showHaloPreview, hideHaloPreview } from "./halo.js";
 import { showWuyiPreview, hideWuyiPreview } from "./wuyiIcon.js";
 import { startBgm, stopBgm, resolveAudioSrc } from "./audio.js";
+import { validateCustomRules } from "./rules.js";
 
 // 锚点显示名（测试台行名后面带）：位置参数的含义跟着锚点走（全屏 / 将面框 / 手牌区 / 将面角 / 角色 / 进度条）
 const FX_ANCHOR_TAGS = { screen: "全屏", self: "将面框", hand: "手牌区", handAvatar: "将面角", player: "角色", progressBar: "进度条", arena: "场地", me: "本地", turn: "回合" };
@@ -205,6 +206,22 @@ function hideAnchorFrame() {
 	}
 }
 
+// 彻底拆掉锚点框（关面板时用）：节点 / 监听 / 记住的 key 都清，下次重开不带上次那条
+function destroyAnchorFrame() {
+	anchorFrameDragEnd();
+	anchorFrameKey = "";
+	anchorFrameAnchor = null;
+	if (anchorFrameNode) {
+		anchorFrameNode.removeEventListener("mousedown", anchorFrameDragStart);
+		anchorFrameNode.removeEventListener("touchstart", anchorFrameDragStart);
+		if (anchorFrameNode.parentNode) {
+			anchorFrameNode.parentNode.removeChild(anchorFrameNode);
+		}
+	}
+	anchorFrameNode = null;
+	anchorFrameLabel = null;
+}
+
 function updateAnchorFrame() {
 	if (!isBrowser || !anchorFrameOn || !anchorFrameKey) {
 		hideAnchorFrame();
@@ -269,6 +286,14 @@ export function closeTestPanel() {
 			player.canvas.style.zIndex = resolvedZIndex();
 		}
 	}
+	// 关面板就把骨骼预览停住：循环素材不会在面板消失后继续占着画布 / 抢性能
+	for (const player of fxPlayers) {
+		try {
+			player.stop();
+		} catch (error) {}
+	}
+	stopVictoryVoice();
+	stopListenPreview();
 	if (typeof testPanelCleanup === "function") {
 		try {
 			testPanelCleanup();
@@ -364,6 +389,10 @@ export function openTestPanel() {
 	// 对局内一键开关：只影响规则触发（测试台预览不受影响）
 	const toggleBtn = makeSpan("", () => {
 		game.saveConfig(FX_CFG.enabled, !fxFxEnabled());
+		// 关总开关时把接管的背景音立刻交还（跟设置页那个开关一个口径）
+		if (!fxFxEnabled()) {
+			stopBgm();
+		}
 		refreshToggle();
 	}, "float:left;padding:2px 8px;font-size:12px");
 	const refreshToggle = () => {
@@ -584,39 +613,297 @@ export function openTestPanel() {
 		}, "min-width:82px;margin-left:4px;padding:2px 6px;font-size:12px")
 	);
 	// 配置导出 / 导入：把调好的各张表（尺寸/位置/开关/音频/暂停/层级/比例 + 预设 + 设置项）打包成 JSON，方便备份与换设备
-		const dumpSettings = () => ({
-			ver: FX_VERSION,
-			scale: lib.config[FX_CFG.scaleMap] || {},
-			offset: lib.config[FX_CFG.offsetMap] || {},
-			disabled: lib.config[FX_CFG.disabled] || [],
-			audioOff: lib.config[FX_CFG.audioOff] || {},
-			hold: lib.config[FX_CFG.holdMap] || {},
-			layer: lib.config[FX_CFG.layerMap] || {},
-			aspect: lib.config[FX_CFG.aspectMap] || {},
-			flip: lib.config[FX_CFG.flipMap] || {},
-			// 六套预设（含各槽数据和当前激活）一并备份
-			presets: lib.config[FX_CFG.presets] || null,
-			// 下面这些是引擎管的设置项（不带 texfx_ 前缀，导入新版会被重置），也一并备份
-			settings: {
-				ratio: lib.config[FX_CFG.ratio],
-				preload: lib.config[FX_CFG.preload],
-				idle: lib.config[FX_CFG.idle],
-				idleMinutes: lib.config[FX_CFG.idleMinutes],
-				keep: lib.config[FX_CFG.keep],
-				level: lib.config[FX_CFG.level],
-				lock: lib.config[FX_CFG.lock],
-				enabled: lib.config[FX_CFG.enabled],
-				handShift: lib.config[FX_CFG.handShift],
-				selfOnly: lib.config[FX_CFG.selfOnly],
-				opacity: lib.config[FX_CFG.opacity],
-				muteSfx: lib.config[FX_CFG.muteSfx],
-				muteBgm: lib.config[FX_CFG.muteBgm],
-				muteVictory: lib.config[FX_CFG.muteVictory],
-				sfxVolume: lib.config[FX_CFG.sfxVolume],
-				victoryVolume: lib.config[FX_CFG.victoryVolume],
-				bgmVolume: lib.config[FX_CFG.bgmVolume],
-			},
-		});
+		// —— 导出：设置项清单直接从 FX_CFG 生成（加新设置项自动跟上）——
+		// 排除项：八张覆盖表与预设 / 外部规则（单独导出）、内部标记（迁移 / 内置预设版本 / 引擎版本 / 熔断表）
+		const EXPORT_SKIP_KEYS = [FX_CFG.scaleMap, FX_CFG.offsetMap, FX_CFG.aspectMap, FX_CFG.layerMap, FX_CFG.flipMap, FX_CFG.disabled, FX_CFG.audioOff, FX_CFG.holdMap, FX_CFG.presets, FX_CFG.customRules, FX_CFG.anchorDone, FX_CFG.v2DefaultsDone, FX_CFG.presetDefaultOnce, FX_CFG.builtinPresetPc, FX_CFG.builtinPresetMobile, FX_CFG.engineVersion, FX_CFG.faultDisabled];
+		const EXPORT_SETTING_NAMES = Object.keys(FX_CFG).filter((name) => !EXPORT_SKIP_KEYS.includes(FX_CFG[name]));
+		const KNOWN_MEDIA_KEYS = new Set(fxOrderedKeys());
+		const IMPORT_TABLES = {
+			scale: { min: 0.01, max: 50 },
+			aspect: { min: 0.05, max: 20 },
+			offset: { min: -10, max: 10 },
+			layer: { min: -100, max: 2147483000, int: true },
+		};
+		// 导入校验（schema）：字段白名单 + 类型 + 范围；有一处错就整包不写
+		const isPlainData = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+		const checkNumberTable = (name, raw, errors) => {
+			const limits = IMPORT_TABLES[name] || (name === "hold" ? { min: 0, max: 20 } : { min: 0.01, max: 50 });
+			const out = {};
+			if (!isPlainData(raw)) {
+				errors.push(`${name} 要是一个对象`);
+				return out;
+			}
+			for (const key of Object.keys(raw)) {
+				if (!KNOWN_MEDIA_KEYS.has(key)) {
+					errors.push(`${name}.${key} 不是已知的素材键`);
+					continue;
+				}
+				const value = raw[key];
+				if (name === "offset" || name === "aspect") {
+					if (!isPlainData(value)) {
+						errors.push(`${name}.${key} 要是 { x, y }`);
+						continue;
+					}
+					const entry = {};
+					for (const axis of ["x", "y"]) {
+						if (value[axis] === undefined) {
+							continue;
+						}
+						const num = Number(value[axis]);
+						if (!Number.isFinite(num) || num < limits.min || num > limits.max) {
+							errors.push(`${name}.${key}.${axis} 超出范围（${limits.min}~${limits.max}）`);
+							continue;
+						}
+						entry[axis] = Math.round(num * 1000) / 1000;
+					}
+					if (Object.keys(entry).length) {
+						out[key] = entry;
+					}
+					continue;
+				}
+				const num = Number(value);
+				if (!Number.isFinite(num) || num < 0) {
+					errors.push(`${name}.${key} 要是非负数`);
+					continue;
+				}
+				if (name === "hold") {
+					// 与 saveHold 同一个夹取：最多 20 秒（极大值不会把对局卡住）
+					out[key] = Math.round(Math.min(num, 20) * 100) / 100;
+					continue;
+				}
+				if (num < limits.min || num > limits.max) {
+					errors.push(`${name}.${key} 超出范围（${limits.min}~${limits.max}）`);
+					continue;
+				}
+				out[key] = limits.int ? Math.round(num) : Math.round(num * 100) / 100;
+			}
+			return out;
+		};
+		const checkBoolTable = (name, raw, errors) => {
+			const out = {};
+			if (!isPlainData(raw)) {
+				errors.push(`${name} 要是一个对象`);
+				return out;
+			}
+			for (const key of Object.keys(raw)) {
+				if (!KNOWN_MEDIA_KEYS.has(key)) {
+					errors.push(`${name}.${key} 不是已知的素材键`);
+					continue;
+				}
+				if (typeof raw[key] !== "boolean") {
+					errors.push(`${name}.${key} 要是 true / false`);
+					continue;
+				}
+				out[key] = raw[key];
+			}
+			return out;
+		};
+		const checkAudioOffTable = (raw, errors) => {
+			const out = {};
+			if (!isPlainData(raw)) {
+				errors.push("audioOff 要是一个对象");
+				return out;
+			}
+			for (const key of Object.keys(raw)) {
+				if (!KNOWN_MEDIA_KEYS.has(key)) {
+					errors.push(`audioOff.${key} 不是已知的素材键`);
+					continue;
+				}
+				const entry = raw[key];
+				if (!isPlainData(entry)) {
+					errors.push(`audioOff.${key} 要是 { sfx, bgm }`);
+					continue;
+				}
+				const clean = {};
+				for (const kind of ["sfx", "bgm"]) {
+					if (entry[kind] !== undefined) {
+						clean[kind] = !!entry[kind];
+					}
+				}
+				if (Object.keys(clean).length) {
+					out[key] = clean;
+				}
+			}
+			return out;
+		};
+		const checkDisabledList = (raw, errors) => {
+			if (!Array.isArray(raw)) {
+				errors.push("disabled 要是素材键数组");
+				return [];
+			}
+			const out = [];
+			for (const key of raw) {
+				if (typeof key !== "string" || !KNOWN_MEDIA_KEYS.has(key)) {
+					errors.push(`disabled 里的 ${key} 不是已知的素材键`);
+					continue;
+				}
+				if (!out.includes(key)) {
+					out.push(key);
+				}
+			}
+			return out;
+		};
+		const checkPresets = (raw, errors) => {
+			if (!isPlainData(raw)) {
+				errors.push("presets 要是一个对象");
+				return null;
+			}
+			const active = PRESET_KEYS.includes(raw.active) ? raw.active : "default";
+			const slots = {};
+			if (raw.slots !== undefined) {
+				if (!isPlainData(raw.slots)) {
+					errors.push("presets.slots 要是一个对象");
+					return null;
+				}
+				for (const slotKey of Object.keys(raw.slots)) {
+					if (!PRESET_KEYS.includes(slotKey)) {
+						errors.push(`presets.slots.${slotKey} 不是预设名`);
+						continue;
+					}
+					const slot = raw.slots[slotKey];
+					if (!isPlainData(slot)) {
+						errors.push(`presets.slots.${slotKey} 要是一个对象`);
+						continue;
+					}
+					const clean = {};
+					for (const tableKey of Object.keys(slot)) {
+						if (tableKey === FX_CFG.scaleMap) {
+							clean[tableKey] = checkNumberTable("scale", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.offsetMap) {
+							clean[tableKey] = checkNumberTable("offset", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.aspectMap) {
+							clean[tableKey] = checkNumberTable("aspect", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.layerMap) {
+							clean[tableKey] = checkNumberTable("layer", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.holdMap) {
+							clean[tableKey] = checkNumberTable("hold", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.flipMap) {
+							clean[tableKey] = checkBoolTable("flip", slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.audioOff) {
+							clean[tableKey] = checkAudioOffTable(slot[tableKey], errors);
+						} else if (tableKey === FX_CFG.disabled) {
+							clean[tableKey] = checkDisabledList(slot[tableKey], errors);
+						} else {
+							errors.push(`presets.slots.${slotKey} 里有不认识的表 ${tableKey}`);
+						}
+					}
+					slots[slotKey] = clean;
+				}
+			}
+			return { active, slots };
+		};
+		// 设置项白名单：类型 / 枚举 / 范围
+		const SETTING_RULES = {
+			ratio: { enum: ["native", "r200", "r175", "r150", "r125", "r100", "r085"] },
+			level: { enum: ["top", "loading", "normal", "poplayer", "cards", "same"] },
+			preload: { enum: ["all", "match", "off"] },
+			fpsCap: { enum: ["off", "f60", "f45", "f30"] },
+			idleMinutes: { number: [1, 120] },
+			keep: { number: [1, fxKeepLimit()] },
+			opacity: { number: [0, 100] },
+			sfxVolume: { number: [0, 200] },
+			victoryVolume: { number: [0, 200] },
+			bgmVolume: { number: [0, 200] },
+			autoRatioMs: { number: [6, 40] },
+			throttle: { number: [0, 60] },
+			faultFrames: { number: [1, 10] },
+			lock: { bool: true },
+			idle: { bool: true },
+			muteSfx: { bool: true },
+			muteBgm: { bool: true },
+			muteVictory: { bool: true },
+			enabled: { bool: true },
+			handShift: { bool: true },
+			tuneLog: { bool: true },
+			selfOnly: { bool: true },
+			perf: { bool: true },
+			nativePerf: { bool: true },
+			canvasClip: { bool: true },
+			faultStop: { bool: true },
+			faultLoose: { bool: true },
+			showAdvanced: { mapBool: true },
+		};
+		const checkSettings = (raw, errors) => {
+			const out = {};
+			if (!isPlainData(raw)) {
+				errors.push("settings 要是一个对象");
+				return out;
+			}
+			for (const name of Object.keys(raw)) {
+				if (!EXPORT_SETTING_NAMES.includes(name)) {
+					errors.push(`settings.${name} 不是可导入的设置项`);
+					continue;
+				}
+				const value = raw[name];
+				if (value === undefined || value === null) {
+					continue;
+				}
+				const rule = SETTING_RULES[name];
+				if (!rule) {
+					errors.push(`settings.${name} 暂不支持导入`);
+					continue;
+				}
+				if (rule.bool) {
+					if (typeof value !== "boolean") {
+						errors.push(`settings.${name} 要是 true / false`);
+						continue;
+					}
+					out[name] = value;
+					continue;
+				}
+				if (rule.enum) {
+					if (!rule.enum.includes(value)) {
+						errors.push(`settings.${name} 只能是 ${rule.enum.join(" / ")}`);
+						continue;
+					}
+					out[name] = value;
+					continue;
+				}
+				if (rule.number) {
+					const num = Number(value);
+					if (!Number.isFinite(num) || num < rule.number[0] || num > rule.number[1]) {
+						errors.push(`settings.${name} 超出范围（${rule.number[0]}~${rule.number[1]}）`);
+						continue;
+					}
+					out[name] = String(Math.round(num));
+					continue;
+				}
+				if (rule.mapBool) {
+					if (!isPlainData(value)) {
+						errors.push(`settings.${name} 要是一个对象`);
+						continue;
+					}
+					const map = {};
+					for (const key of Object.keys(value)) {
+						map[key] = !!value[key];
+					}
+					out[name] = map;
+				}
+			}
+			return out;
+		};
+		const dumpSettings = () => {
+			const settings = {};
+			for (const name of EXPORT_SETTING_NAMES) {
+				settings[name] = lib.config[FX_CFG[name]];
+			}
+			return {
+				ver: FX_VERSION,
+				scale: lib.config[FX_CFG.scaleMap] || {},
+				offset: lib.config[FX_CFG.offsetMap] || {},
+				disabled: lib.config[FX_CFG.disabled] || [],
+				audioOff: lib.config[FX_CFG.audioOff] || {},
+				hold: lib.config[FX_CFG.holdMap] || {},
+				layer: lib.config[FX_CFG.layerMap] || {},
+				aspect: lib.config[FX_CFG.aspectMap] || {},
+				flip: lib.config[FX_CFG.flipMap] || {},
+				// 六套预设（含各槽数据和当前激活）一并备份
+				presets: lib.config[FX_CFG.presets] || null,
+				// 外部规则表（JSON 文本）也备份
+				customRules: typeof lib.config[FX_CFG.customRules] === "string" ? lib.config[FX_CFG.customRules] : "",
+				settings,
+			};
+		};
 
 		// 诊断文本：版本 / 指纹 / 缺失 / 关键设置 / 警告 / 最近触发（都从现成状态里取，不改任何东西）
 		const buildDiagnostics = () => {
@@ -638,7 +925,7 @@ export function openTestPanel() {
 			const more = names.length > shown.length ? ` 另有 ${names.length - shown.length} 项` : "";
 			lines.push(`指纹 ${assetFingerprint || "读取中…"} ｜ 缓存 ${cached} 套 ｜ 缺失 ${missing}${shown.length ? "：" + shown.join("、") + more : ""}`);
 			lines.push(
-				`预设 ${PRESET_LABELS[presetActive()] || presetActive()} ｜ 特效 ${fxFxEnabled() ? "开" : "关"} ｜ 进度条让位 ${lib.config[FX_CFG.handShift] ? "开" : "关"} ｜ 特效层级 ${lib.config[FX_CFG.level] || "cards"} ｜ 渲染分辨率 ${lib.config[FX_CFG.ratio] || "native"} ｜ 预加载 ${lib.config[FX_CFG.preload] || "all"}`
+				`预设 ${PRESET_LABELS[presetActive()] || presetActive()} ｜ 特效 ${fxFxEnabled() ? "开" : "关"} ｜ 进度条让位 ${lib.config[FX_CFG.handShift] ? "开" : "关"} ｜ 特效层级 ${lib.config[FX_CFG.level] || "cards"} ｜ 渲染分辨率 ${lib.config[FX_CFG.ratio] || "native"} ｜ 预加载 ${preloadMode()}${preloadMode() === "all" ? "（解码贴图约 1.7 GB）" : ""}`
 			);
 			lines.push(`每帧 ${fxFrameStats.avg.toFixed(2)}ms（最近 ${fxFrameStats.last.toFixed(2)} / 峰值 ${fxFrameStats.max.toFixed(2)} ｜ ${fxFrameStats.frames} 帧）｜ 性能优化 ${fxPerfOn() ? "开" : "关"} ｜ 原生性能 ${fxNativePerfOn() ? "开" : "关"} ｜ 首帧 ${fxFrameStats.firstFrameMs.toFixed(0)}ms ｜ ${fxFrameStats.layers} 层 ${fxFrameStats.verts} 顶点 ｜ 锚点 ${fxFrameStats.anchor || "-"}`);
 			lines.push(`警告 ${fxWarnings.length} 条${fxWarnings.length ? "：\n  " + fxWarnings.join("\n  ") : ""}`);
@@ -665,32 +952,110 @@ export function openTestPanel() {
 				ioTip.textContent = "没有拿到配置内容";
 				return false;
 			}
+			let data;
 			try {
-				const data = JSON.parse(text);
-				if (data.scale && typeof data.scale === "object") game.saveConfig(FX_CFG.scaleMap, data.scale);
-				if (data.offset && typeof data.offset === "object") game.saveConfig(FX_CFG.offsetMap, data.offset);
-				if (Array.isArray(data.disabled)) game.saveConfig(FX_CFG.disabled, data.disabled);
-				if (data.audioOff && typeof data.audioOff === "object") game.saveConfig(FX_CFG.audioOff, data.audioOff);
-				if (data.hold && typeof data.hold === "object") game.saveConfig(FX_CFG.holdMap, data.hold);
-				if (data.layer && typeof data.layer === "object") game.saveConfig(FX_CFG.layerMap, data.layer);
-				if (data.aspect && typeof data.aspect === "object") game.saveConfig(FX_CFG.aspectMap, data.aspect);
-				if (data.flip && typeof data.flip === "object") game.saveConfig(FX_CFG.flipMap, data.flip);
-				if (data.presets && typeof data.presets === "object") game.saveConfig(FX_CFG.presets, data.presets);
-				if (data.settings && typeof data.settings === "object") {
-					for (const name of ["ratio", "preload", "idle", "idleMinutes", "keep", "level", "lock", "enabled", "handShift", "selfOnly", "opacity", "muteSfx", "muteBgm", "muteVictory", "sfxVolume", "victoryVolume", "bgmVolume"]) {
-						if (data.settings[name] !== undefined) {
-							game.saveConfig(FX_CFG[name], data.settings[name]);
-						}
-					}
-				}
-				renderPage();
-				refreshPresetRow();
-				ioTip.textContent = "配置已导入（尺寸/位置/比例/层级/开关/音频/暂停/预设 已写回）";
-				return true;
+				data = JSON.parse(text);
 			} catch (error) {
 				ioTip.textContent = "导入失败：不是合法的 JSON";
 				return false;
 			}
+			if (!isPlainData(data)) {
+				ioTip.textContent = "导入失败：最外层要是一个对象";
+				return false;
+			}
+			// 先全部校验（只校验不写）→ 一处错就整包不写，不把脏数据存进配置
+			const errors = [];
+			const clean = {};
+			if (data.ver !== undefined && data.ver !== null) {
+				clean.ver = String(data.ver);
+			}
+			if (data.scale !== undefined) {
+				clean.scale = checkNumberTable("scale", data.scale, errors);
+			}
+			if (data.offset !== undefined) {
+				clean.offset = checkNumberTable("offset", data.offset, errors);
+			}
+			if (data.aspect !== undefined) {
+				clean.aspect = checkNumberTable("aspect", data.aspect, errors);
+			}
+			if (data.layer !== undefined) {
+				clean.layer = checkNumberTable("layer", data.layer, errors);
+			}
+			if (data.hold !== undefined) {
+				clean.hold = checkNumberTable("hold", data.hold, errors);
+			}
+			if (data.flip !== undefined) {
+				clean.flip = checkBoolTable("flip", data.flip, errors);
+			}
+			if (data.audioOff !== undefined) {
+				clean.audioOff = checkAudioOffTable(data.audioOff, errors);
+			}
+			if (data.disabled !== undefined) {
+				clean.disabled = checkDisabledList(data.disabled, errors);
+			}
+			if (data.presets !== undefined) {
+				clean.presets = checkPresets(data.presets, errors);
+			}
+			if (data.settings !== undefined) {
+				clean.settings = checkSettings(data.settings, errors);
+			}
+			let customRulesText = null;
+			if (data.customRules !== undefined) {
+				if (typeof data.customRules !== "string") {
+					errors.push("customRules 要是一段 JSON 字符串");
+				} else if (data.customRules.trim()) {
+					try {
+						const checked = validateCustomRules(JSON.parse(data.customRules));
+						if (checked.errors.length) {
+							for (const message of checked.errors) {
+								errors.push(`customRules ${message}`);
+							}
+						} else {
+							customRulesText = data.customRules.trim();
+						}
+					} catch (error) {
+						errors.push("customRules 不是合法 JSON");
+					}
+				} else {
+					customRulesText = "";
+				}
+			}
+			if (errors.length) {
+				const shown = errors.slice(0, 6).join("；");
+				ioTip.textContent = `导入失败（没有写入任何配置）：${shown}${errors.length > 6 ? `；…另有 ${errors.length - 6} 处` : ""}`;
+				return false;
+			}
+			// 校验全过才写
+			if (clean.scale) game.saveConfig(FX_CFG.scaleMap, clean.scale);
+			if (clean.offset) game.saveConfig(FX_CFG.offsetMap, clean.offset);
+			if (clean.aspect) game.saveConfig(FX_CFG.aspectMap, clean.aspect);
+			if (clean.layer) game.saveConfig(FX_CFG.layerMap, clean.layer);
+			if (clean.hold) game.saveConfig(FX_CFG.holdMap, clean.hold);
+			if (clean.flip) game.saveConfig(FX_CFG.flipMap, clean.flip);
+			if (clean.audioOff) game.saveConfig(FX_CFG.audioOff, clean.audioOff);
+			if (clean.disabled) game.saveConfig(FX_CFG.disabled, clean.disabled);
+			if (clean.presets) game.saveConfig(FX_CFG.presets, clean.presets);
+			if (clean.settings) {
+				for (const name of Object.keys(clean.settings)) {
+					game.saveConfig(FX_CFG[name], clean.settings[name]);
+				}
+				// 导入里只要把总开关关了 / 开了静音背景音，就立刻把接管的 BGM 交还
+				if (clean.settings.enabled === false || clean.settings.muteBgm === true) {
+					stopBgm();
+				}
+			}
+			let rulesNote = "";
+			if (customRulesText !== null) {
+				game.saveConfig(FX_CFG.customRules, customRulesText);
+				const reloaded = typeof window !== "undefined" && window.nnTexFx && typeof window.nnTexFx.reloadRules === "function" ? window.nnTexFx.reloadRules() : false;
+				if (!reloaded) {
+					rulesNote = "；规则表已写入但重整失败（看测试台底部「警告」）";
+				}
+			}
+			renderPage();
+			refreshPresetRow();
+			ioTip.textContent = `配置已导入${clean.ver ? `（来自 ${clean.ver}）` : ""}：尺寸 / 位置 / 比例 / 层级 / 开关 / 音频 / 暂停 / 预设 / 设置项 已写回${rulesNote}`;
+			return true;
 		};
 		const applyImport = () => applyImportText(ioArea.value);
 		// Electron：取 remote.dialog（@electron/remote 或旧版 electron.remote）
@@ -824,19 +1189,24 @@ export function openTestPanel() {
 		const saveRulesBtn = makeSpan("保存规则表", () => {
 			const text = String(ioArea.value || "").trim();
 			if (text) {
+				let parsed = null;
 				try {
-					const parsed = JSON.parse(text);
-					if (!Array.isArray(parsed)) {
-						throw new Error("要是一个 JSON 数组");
-					}
+					parsed = JSON.parse(text);
 				} catch (error) {
-					ioTip.textContent = `规则表没保存：${(error && error.message) || "不是合法 JSON 数组"}`;
+					ioTip.textContent = `规则表没保存：不是合法 JSON（${(error && error.message) || "解析失败"}）`;
+					return;
+				}
+				// 逐条查字段类型 / 结构：脏规则不会写进配置（也就不会把整套规则搞挂）
+				const checked = validateCustomRules(parsed);
+				if (checked.errors.length) {
+					const shown = checked.errors.slice(0, 6).join("；");
+					ioTip.textContent = `规则表没保存（没有写入任何规则）：${shown}${checked.errors.length > 6 ? `；…另有 ${checked.errors.length - 6} 处` : ""}`;
 					return;
 				}
 			}
 			game.saveConfig(FX_CFG.customRules, text);
 			const ok = typeof window !== "undefined" && window.nnTexFx && typeof window.nnTexFx.reloadRules === "function" ? window.nnTexFx.reloadRules() : false;
-			ioTip.textContent = ok ? "规则表已保存并立刻生效（旧规则技已撕、按新表重装）" : "规则表已保存（下次加载扩展时生效）";
+			ioTip.textContent = ok ? "规则表已保存并立刻生效（旧规则技已撕、按新表重装）" : "规则表已保存，但重新装配失败：看测试台底部「警告」（改对后再点「保存规则表」能立刻恢复）";
 		}, "min-width:70px;margin-left:2px;padding:2px 4px;font-size:12px");
 		searchRow.appendChild(
 			makeSpan("规则表", () => {
@@ -983,6 +1353,9 @@ export function openTestPanel() {
 	let playlist = [];
 	let previewTimer = null;
 	let previewRunning = false;
+	// 当前这条预览的起点时间 / 本次允许的最长停留（队列兑底超时用）
+	let previewSince = 0;
+	let previewTimeout = 20000;
 	const loopBtn = makeSpan("↻ 循环", () => {
 		loopOn = !loopOn;
 		if (!loopOn) {
@@ -999,6 +1372,10 @@ export function openTestPanel() {
 		for (const player of fxPlayers) {
 			player.stop();
 		}
+		previewSince = Date.now();
+		// 单条兑底超时：正常靠「节点空了」推进，这只防卡死 → 放宽到 20s（cm_zhenwang 动画 12.8s 别被截断）
+		const previewConf = FX_MEDIA[key];
+		previewTimeout = Math.max(20000, (previewConf && typeof previewConf.duration === "number" ? previewConf.duration : 0) + 8000);
 		// 光环是 DOM 图标（不是骨骼动画）→ 用 halo.js 的预览把它挂出来
 		if (FX_HALO_KEYS.includes(key)) {
 			hideProgressPreview();
@@ -1047,7 +1424,16 @@ export function openTestPanel() {
 			return;
 		}
 		previewTimer = setInterval(() => {
+			// 注意：最小化后也必须继续推进 —— 最小化正是为了把面板收起来看特效；
+			// 按 collapsed 暂停会让「试看全部 / 循环」在最小化时卡住（看不见东西）
 			if (fxPlayers.some((player) => player.nodes.length)) {
+				// 兑底：超过 previewTimeout 还在播 → 强制停掉，下一拍推进队列
+				if (previewSince && Date.now() - previewSince > previewTimeout) {
+					for (const player of fxPlayers) {
+						player.stop();
+					}
+					previewSince = Date.now();
+				}
 				return;
 			}
 			if (playlist.length) {
@@ -1077,9 +1463,15 @@ export function openTestPanel() {
 			return;
 		}
 		const pool = allKeys.filter(inGroup);
-		playlist = searchText ? pool.filter((key) => fxLabel(key).includes(searchText)) : pool.slice();
+		const matched = searchText ? pool.filter((key) => fxLabel(key).includes(searchText)) : pool.slice();
+		// 循环素材（雄姿字 / 龙鳞 / 框粒子 / 霆威定格 / 寂灭光柱…）节点永不为空 → 会把队列卡住，整条跳过
+		playlist = matched.filter((key) => !(FX_MEDIA[key] && FX_MEDIA[key].loop));
+		const skippedLoop = matched.length - playlist.length;
 		loopKey = "";
 		previewRunning = true;
+		if (skippedLoop > 0) {
+			ioTip.textContent = `试看全部：跳过 ${skippedLoop} 条循环素材（循环预览请用「↻ 循环」）`;
+		}
 		playAllBtn.textContent = "■ 停止试看";
 		playAllBtn.style.background = "rgba(255,150,120,0.35)";
 		ensurePreviewTimer();
@@ -1090,12 +1482,19 @@ export function openTestPanel() {
 		hideProgressPreview();
 		hideHaloPreview();
 		hideWuyiPreview();
+		// 骨骼预览也一起停（以前只收预览层，循环动画会在面板消失后继续跑）
+		for (const player of fxPlayers) {
+			try {
+				player.stop();
+			} catch (error) {}
+		}
 		if (previewTimer !== null) {
 			clearInterval(previewTimer);
 			previewTimer = null;
 		}
 		loopKey = "";
 		playlist = [];
+		previewSince = 0;
 		if (previewRunning) {
 			previewRunning = false;
 			playAllBtn.textContent = "▶ 试看全部";
@@ -1142,7 +1541,9 @@ export function openTestPanel() {
 		const preloadText = progress && progress.total ? ` ｜ 预载 ${progress.done}/${progress.total}${progress.running ? "…" : ""}` : "";
 		const retry = spinePlayer.retryInfo;
 		const retryText = missing && retry && retry.attempts ? ` ｜ 已重试 ${retry.attempts} 次` : "";
-		infoRow.textContent = `扩展 ${FX_VERSION} ｜ 本体 ${engine} ｜ 指纹 ${assetFingerprint || "读取中…"} ｜ 缓存 ${cached} 套 ｜ 缺失 ${missing}${preloadText}${retryText}`;
+		const preMode = preloadMode();
+		const preWarn = preMode === "all" ? " ｜ 预载：全部素材（解码贴图约 1.7 GB，高内存）" : preMode === "match" ? " ｜ 预载：仅参战武将" : " ｜ 预载：关闭";
+		infoRow.textContent = `扩展 ${FX_VERSION} ｜ 本体 ${engine} ｜ 指纹 ${assetFingerprint || "读取中…"} ｜ 缓存 ${cached} 套 ｜ 缺失 ${missing}${preloadText}${retryText}${preWarn}`;
 		if (!fxTriggerLogEnabled()) {
 			triggerRow.textContent = "最近触发：未开启记录（设置 → 扩展 → 武将特效 → 记录最近触发）";
 		} else if (fxTriggerLog.length) {
@@ -1447,6 +1848,13 @@ export function openTestPanel() {
 					}, "min-width:40px;margin:0 0 0 1px;padding:2px 2px;font-size:12px")
 				);
 			} else if (adjustMode === "flip") {
+				// 伪素材（进度条 / 光环 / 武翊徽记）不走 Spine 的 flipX；跟随进度条的层（碎裂 / 寂灭光柱）翻转由条决定
+				// （2D 进度条本身不读 effectiveFlip，单翻层会跟条错位）→ 这几类都不提供单独的镜像按钮
+				if (PROGRESS_KEYS.includes(mediaKey) || FX_HALO_KEYS.includes(mediaKey) || FX_WUYI_KEYS.includes(mediaKey) || PROGRESS_FOLLOW_KEYS[mediaKey]) {
+					item.appendChild(makeSpan("镜像：跟随进度条 / 不适用", null, "cursor:default;border:none;opacity:0.6;padding:2px 2px;font-size:11px"));
+					listBox.appendChild(item);
+					continue;
+				}
 				// 镜像：左右翻转（不填 = 用素材表里的 flipX）—— 碎裂/光柱这类朝一个方向的有用
 				const flipBtn = makeSpan("", null, "min-width:72px;margin:0 1px;padding:2px 6px;font-size:12px");
 				// 锚在进度条上的（碎裂 / 寂灭光柱）：进度条被让位镜像时效果也跟着翻 → 显示成「开」
@@ -1613,6 +2021,11 @@ export function openTestPanel() {
 		if (event.type === "mousedown" && event.button !== 0) {
 			return;
 		}
+		// 搜索框 / 文本框 / 可编辑标签里的拖选不要变成拖面板
+		const dragTarget = event.target;
+		if (dragTarget && (dragTarget.tagName === "INPUT" || dragTarget.tagName === "TEXTAREA" || dragTarget.isContentEditable)) {
+			return;
+		}
 		const zoom = game.documentZoom || 1;
 		const rect = panel.getBoundingClientRect();
 		const point = dragPoint(event);
@@ -1642,7 +2055,7 @@ export function openTestPanel() {
 		stopListenPreview();
 		savePanelPos();
 		anchorFrameOn = false;
-		hideAnchorFrame();
+		destroyAnchorFrame();
 		hideHaloPreview();
 		hideWuyiPreview();
 		dragOrigin = null;

@@ -1,7 +1,7 @@
 // 武将特效 · 扩展入口（注册规则 / 设置项 / 钩子 / 进度条与常驻层 watcher；precontent 做旧配置迁移、预设初始化、布局切手杀）
 import { lib, game, ui } from "../../noname.js";
 import { FX_MEDIA, FX_VERSION } from "./src/data.js";
-import { FX_CFG, isBrowser, fxWarnings, fxScheduleIdle, fxWarn, fxIdleEnabled, fxIdleMinutes, fxKeepCount, preloadMode, preloadEnabled, fxAnimationAllowed, migrateLegacyMaps, migrateAnchorOverrides, initPresets, applyBuiltinPcPreset, applyBuiltinMobilePreset, isMediaDisabled, setMediaDisabled, fxHandShiftEnabled, fxSelfOnly, fxPerfOn } from "./src/settings.js";
+import { FX_CFG, isBrowser, fxWarnings, fxScheduleIdle, fxWarn, fxIdleEnabled, fxIdleMinutes, fxKeepCount, preloadMode, preloadEnabled, fxAnimationAllowed, migrateLegacyMaps, migrateAnchorOverrides, initPresets, applyBuiltinPcPreset, applyBuiltinMobilePreset, isMediaDisabled, setMediaDisabled, fxHandShiftEnabled, fxSelfOnly, fxPerfOn, fxSetPauseFlag, fxPaused, migrateV2Defaults } from "./src/settings.js";
 import { stopBgm } from "./src/audio.js";
 import { spinePlayer, fxPlayers, fxPlayerFor } from "./src/spine.js";
 import { fxExtrasOf, playFxLocal, fxComputeFingerprint, fxCheckEngineVersion, fxReportMissingAssets } from "./src/media.js";
@@ -11,6 +11,7 @@ import { activeRules, ruleSkillId, buildRuleSkill } from "./src/rules.js";
 import { FX_CONFIG, fxSettingsHelp } from "./src/configItems.js";
 import { installMenuCollapse, uninstallMenuCollapse } from "./src/menuCollapse.js";
 import { installVictoryHook, uninstallVictoryHook } from "./src/victory.js";
+import { installSettleHook, uninstallSettleHook } from "./src/settle.js";
 import { startHandFxWatcher, stopHandFxWatcher } from "./src/handfx.js";
 import { startProgressWatcher, stopProgressWatcher, progressHandShift, setSmcLockedReplay, setBarActiveReplay } from "./src/progress.js";
 import { startHaloWatcher, stopHaloWatcher, setHaloReplay } from "./src/halo.js";
@@ -236,6 +237,53 @@ export default function () {
 		if (el && el.parentNode) {
 			el.parentNode.removeChild(el);
 		}
+	}
+
+	// 页面隐藏 / 窗口失焦 → 特效帧循环暂停（回焦 / 回前台再续上）；监听在 onremove 里拆
+	const fxPauseHandlers = { visibility: null, blur: null, focus: null };
+	// 记暂停标志；要暂停时直接让两块画布停下并记下暂停起点
+	// （隐藏页的 rAF 会被浏览器直接冻结，等 render() 自己去 pauseLoop 可能永远不执行）
+	function applyFxPauseFlag(name, value) {
+		fxSetPauseFlag(name, value);
+		if (!fxPaused()) {
+			return;
+		}
+		for (const player of fxPlayers) {
+			try {
+				player.pauseLoop();
+			} catch (error) {}
+		}
+	}
+	function installFxPauseWatch() {
+		if (!isBrowser || typeof document === "undefined" || fxPauseHandlers.visibility) {
+			return;
+		}
+		applyFxPauseFlag("hidden", !!document.hidden);
+		fxPauseHandlers.visibility = () => applyFxPauseFlag("hidden", !!document.hidden);
+		fxPauseHandlers.blur = () => applyFxPauseFlag("blur", true);
+		fxPauseHandlers.focus = () => applyFxPauseFlag("blur", false);
+		document.addEventListener("visibilitychange", fxPauseHandlers.visibility);
+		window.addEventListener("blur", fxPauseHandlers.blur);
+		window.addEventListener("focus", fxPauseHandlers.focus);
+	}
+	function uninstallFxPauseWatch() {
+		if (!isBrowser || typeof document === "undefined") {
+			return;
+		}
+		if (fxPauseHandlers.visibility) {
+			document.removeEventListener("visibilitychange", fxPauseHandlers.visibility);
+			fxPauseHandlers.visibility = null;
+		}
+		if (fxPauseHandlers.blur) {
+			window.removeEventListener("blur", fxPauseHandlers.blur);
+			fxPauseHandlers.blur = null;
+		}
+		if (fxPauseHandlers.focus) {
+			window.removeEventListener("focus", fxPauseHandlers.focus);
+			fxPauseHandlers.focus = null;
+		}
+		fxSetPauseFlag("hidden", false);
+		fxSetPauseFlag("blur", false);
 	}
 
 	// Spine 播放器（画布 + 骨骼缓存 + 每帧渲染）：src/spine.js
@@ -467,11 +515,13 @@ export default function () {
 		delete lib.translate[`${id}_info`];
 	}
 
-	texApi.install = function () {
-		if (installed.length) {
-			return true;
-		}
-		const created = [];
+	// 先把要装的规则全部构造出来（只构造、不写 lib）：单条抛错返回 null，调用方据此保留旧规则
+	// replacing = true 时，只允许替换「我们自己装上去的 id」（installed 里那些）——
+	// 跟引擎 / 其它扩展重名的技能不抢（不然保存一次规则表就把人家覆盖/卸载时删掉）
+	function buildRulePlan(replacing) {
+		const plan = [];
+		const planned = new Set();
+		const own = new Set(installed);
 		try {
 			for (const rule of activeRules()) {
 				if (!rule) {
@@ -483,14 +533,33 @@ export default function () {
 					continue;
 				}
 				const id = ruleSkillId(rule);
-				if (!lib.skill[id]) {
-					lib.skill[id] = buildRuleSkill(rule);
-					lib.translate[id] = MECHANIC_NAME;
-					lib.translate[`${id}_info`] = MECHANIC_DESCRIPTION;
-					created.push(id);
+				if (planned.has(id)) {
+					continue;
 				}
-				if (!game.addGlobalSkill(id)) {
-					fxWarn("注册全局规则技能失败：", id);
+				if (lib.skill[id] && !(replacing && own.has(id))) {
+					continue;
+				}
+				plan.push({ id, skill: buildRuleSkill(rule) });
+				planned.add(id);
+			}
+		} catch (error) {
+			fxWarn("规则构造失败，保留原规则不动：", error);
+			return null;
+		}
+		return plan;
+	}
+	function applyRulePlan(plan) {
+		const created = [];
+		try {
+			for (const entry of plan) {
+				// 打个标记：规则表校验时靠它认出「这是本扩展自己的规则技能」，不算重名
+				entry.skill.__texfx = true;
+				lib.skill[entry.id] = entry.skill;
+				lib.translate[entry.id] = MECHANIC_NAME;
+				lib.translate[`${entry.id}_info`] = MECHANIC_DESCRIPTION;
+				created.push(entry.id);
+				if (!game.addGlobalSkill(entry.id)) {
+					fxWarn("注册全局规则技能失败：", entry.id);
 				}
 			}
 		} catch (error) {
@@ -502,13 +571,28 @@ export default function () {
 		}
 		installed.push(...created);
 		return true;
+	}
+	texApi.install = function () {
+		if (installed.length) {
+			return true;
+		}
+		const plan = buildRulePlan(false);
+		if (!plan) {
+			return false;
+		}
+		return applyRulePlan(plan);
 	};
-	// 外部规则表在测试台里改完 → 先把旧的规则技撤掉、再按新表装一遍（立刻生效）
+	// 外部规则表在测试台里改完 → 按新表重装一遍（立刻生效）：
+	// 先把新规则全部构造好（构造失败则旧规则原样保留、不会先拆再报错）
 	texApi.reload = function () {
+		const plan = buildRulePlan(true);
+		if (!plan) {
+			return false;
+		}
 		for (const id of installed.splice(0)) {
 			uninstallRule(id);
 		}
-		return texApi.install();
+		return applyRulePlan(plan);
 	};
 
 	return {
@@ -528,6 +612,12 @@ export default function () {
 				migrateAnchorOverrides();
 			} catch (error) {
 				fxWarn("锚点配置迁移失败：", error);
+			}
+			// 2.0 新默认值：老安装里仍等于 1.7 旧默认的四个键改成新默认（只迁一次；用户主动选过的其它值不动）
+			try {
+				migrateV2Defaults();
+			} catch (error) {
+				fxWarn("2.0 默认值迁移失败：", error);
 			}
 			// 六套参数预设：初始化/迁移（老设备把当前参数挪进自定义1）+ 内置的电脑版 / 手机版预设落槽；1.5 起新素材直接加进 data.js 的 FX_MEDIA 即可
 			try {
@@ -689,11 +779,23 @@ export default function () {
 					player.warmUp();
 				}
 			}, 1200);
+			// 页面隐藏 / 失焦 → 特效帧循环暂停（回焦再续）
+			try {
+				installFxPauseWatch();
+			} catch (error) {
+				fxWarn("帧循环暂停监听失败：", error);
+			}
+			// 结算收尾（先装）：game.over 时撤掉光环 / 徽记 / 循环层，交还本体 BGM
+			try {
+				installSettleHook();
+			} catch (error) {
+				fxWarn("结算收尾初始化失败：", error);
+			}
 			// 防误删：锁定后隐藏删除选项 + 拦截 removeExtension（失败不影响扩展其他功能）
 			try {
 				installDeleteGuard();
 				installRemoveGuard();
-				// 设置项：性能 / 预载与内存 / 排查（高级）三组默认收起，点标题展开
+				// 设置项：除「特效」外五组默认收起（安全 / 性能 / 预载与内存 / 声音 / 排查（高级）），点标题展开
 				installMenuCollapse();
 			} catch (error) {
 				fxWarn("防误删初始化失败：", error);
@@ -716,6 +818,7 @@ export default function () {
 			// 开局先把运行时/上下文热起来（首播不再临时编译着色器）
 			for (const player of fxPlayers) {
 				player.warmUp();
+				player.resumeLoop();
 			}
 			startPreloadWatcher();
 			startIdleSweeper();
@@ -764,7 +867,9 @@ export default function () {
 				uninstallDeleteGuard();
 				uninstallRemoveGuard();
 				uninstallMenuCollapse();
-				uninstallVictoryHook();
+				uninstallVictoryHook(); // 先拆后装的胜利钩，再拆结算钩（两层包装反序还原）
+				uninstallSettleHook();
+				uninstallFxPauseWatch();
 				stopHandShiftWatcher();
 				stopHandFxWatcher();
 				stopProgressWatcher();
@@ -832,13 +937,13 @@ export default function () {
 				"<div>· <b>胜利语音</b>：对局胜利后按「武将 + 已发动形态」播一条（势周瑜 / 势魏延 / 势太史慈 / 手杀曹髦 / 玄司马昭 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋吕布）</div>" +
 				"<div style='margin-top:6px'><b>测试台</b>：设置 → 扩展 → 武将特效 → 特效测试台（再点一次关闭）。上面两排按钮：调参〔尺寸 / 位置 / 比例 / 层级 / 镜像〕、其它〔开关 / 音频 / 暂停 / 胜利〕；下面可按武将筛选、搜索、分页，还有六套预设与配置导出 / 导入。</div>" +
 				"<div style='margin-top:6px'><b>调参怎么用</b>：点素材名试看 → 点 ± 微调（改动立刻存进当前预设）→ 想改回就点「重置」；「位置」模式还能按住锚点框拖（只有有锚点的素材，全屏的用按钮）或键盘 ←→↑↓ 微调；只有「默认」（基准）改不动，电脑版 / 手机版 / 自定义1~3 都能直接调（电脑版 / 手机版 里点【重置】是还原成内置参数）。</div>" +
-				"<div style='margin-top:6px'><b>设置项</b>（性能 / 预载与内存 / 排查（高级）三组默认收起，点分组标题展开；每项的详细说明都在本页最后「设置项说明」那一节）：锁定扩展（防误删）、分组：安全（锁定扩展）、特效（启用特效总开关、特效测试台、只播我自己的特效、同一特效最小间隔、特效层级、全局不透明度、进度条让位）、性能（性能优化、原生性能、自适应分辨率阈值、渲染分辨率、特效帧率上限、精准画布）、预载与内存（预加载素材、贴图闲置释放 + 闲置时间 / 保留套数）、声音（三个静音开关 + 音效 / 胜利语音 / 背景音音量）、排查（高级）（记录最近触发、渲染异常自动停用 / 连续帧数 / 间歇警告）。</div>" +
+				"<div style='margin-top:6px'><b>设置项</b>（除「特效」外五组默认收起：安全 / 性能 / 预载与内存 / 声音 / 排查（高级），点分组标题展开；每项的详细说明都在本页最后「设置项说明」那一节）：锁定扩展（防误删）、分组：安全（锁定扩展）、特效（启用特效总开关、特效测试台、只播我自己的特效、同一特效最小间隔、特效层级、全局不透明度、进度条让位）、性能（性能优化、原生性能、自适应分辨率阈值、渲染分辨率、特效帧率上限、精准画布）、预载与内存（预加载素材、贴图闲置释放 + 闲置时间 / 保留套数）、声音（三个静音开关 + 音效 / 胜利语音 / 背景音音量）、排查（高级）（记录最近触发、渲染异常自动停用 / 连续帧数 / 间歇警告）。</div>" +
 				"<div style='margin-top:6px'><b>三根进度条</b>：手杀神马超（霆竖条）、势魏延（壮誓双列）、手杀曹髦（道心剑形条），只显本地玩家；“进度条让位”开 → 贴将面右缘并让手牌区挪位，关 → 手牌区最右端上方。</div>" +
 				"<div style='margin-top:6px'><b>常见问题</b></div>" +
 				"<div>· 特效不播：看测试台底部“缺失”是不是 0（非 0 就重装完整包）；再看“预设”是不是“默认”（基准全是 1.0）。</div>" +
-				"<div>· 画面卡：设置里把“渲染分辨率”调到“推荐 1.5”，或打开“贴图闲置释放”。</div>" +
+				"<div>· 画面卡：设置里把“渲染分辨率”调到“推荐 1.5”，并确认“预加载素材”是「仅参战武将」（默认）；“全部素材”会一次解码约 1.7 GB 贴图。</div>" +
 				"<div>· 想关掉某一条：测试台 → 开关 → 点该条的“启用中”变“已关闭”（游戏内不再播，测试台仍可预览）。</div>" +
-				"<div>· 想关掉音效：设置里的“静音动画音效 / 静音背景音 / 静音胜利语音”，或测试台 → 音频 → 逐条开关。</div>" +
+				"<div>· 想关闭音效：设置里的“静音动画音效 / 静音背景音 / 静音胜利语音”，或测试台 → 音频 → 逐条开关（接管的背景音会在阵亡 / 对局结束 / 关总开关 / 开静音时交还本体）。</div>" +
 				"<div>· 素材没播又不知道卡在哪：设置里打开“记录最近触发”，测试台底部会显示最近一次触发；再点“诊断”把版本 / 指纹 / 缺失 / 警告 / 最近触发一起复制出来。</div>" +
 				"<div>· 删除扩展：先在设置里关掉“锁定扩展（防误删）”，重开扩展菜单才会出现删除按钮。</div>" +
 				fxSettingsHelp() +
@@ -860,7 +965,7 @@ export default function () {
 			},
 			author: "无名",
 			version: FX_VERSION,
-			intro: "<b style='color:#ffd76e'>【素材来源】</b>三国杀移动版（版权归官方，仅限个人学习与欣赏，勿商用或二次分发）<br><b style='color:#ffd76e'>【内容】</b>给 10 位武将的技能补 Spine 骨骼演出 / 配音 / 背景音接管，另有三根手杀式进度条（只显本地玩家）<br><b style='color:#ffd76e'>【已支持】</b>势周瑜 / 势魏延 / 手杀曹髦 / 玄司马昭 / 势太史慈 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋关羽 / 谋吕布<br><b style='color:#74c0fc'>【详细说明】</b>主菜单 → 其它 → 帮助 → 「武将特效」：每位武将有哪些特效、测试台怎么用、设置项、进度条、常见问题都在那一页<br><b style='color:#adb5bd'>【适配】</b>无名杀本体 1.11.6.1",
+			intro: "<b style='color:#ffd76e'>【素材来源】</b>三国杀移动版（版权归官方，仅限个人学习与欣赏，勿商用或二次分发）<br><b style='color:#ffd76e'>【内容】</b>给 10 位武将的技能补 Spine 骨骼演出 / 配音 / 背景音接管，另有三根手杀式进度条（只显本地玩家）<br><b style='color:#ffd76e'>【已支持】</b>势周瑜 / 势魏延 / 手杀曹髦 / 玄司马昭 / 势太史慈 / 势赵云 / 手杀神马超 / 手杀神姜维 / 谋关羽 / 谋吕布<br><b style='color:#74c0fc'>【详细说明】</b>主菜单 → 其它 → 帮助 → 「武将特效」：每位武将有哪些特效、测试台怎么用、设置项、进度条、常见问题都在那一页<br><b style='color:#adb5bd'>【适配】</b>无名杀本体 1.11.6~1.11.7",
 		},
 	};
 }

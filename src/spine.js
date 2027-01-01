@@ -1,7 +1,7 @@
 // 武将特效 · Spine 播放器（WebGL 画布×2：主画布 + 低层级画布 / 骨骼缓存 / 每帧渲染 / 层级 / 锚点 / 补间 / 资源回收）
 import { lib, ui, game, _status } from "../../../noname.js";
 import { FX_ANIM, FX_IMAGE, FX_MEDIA, FX_RUNTIME, fxLayerOf } from "./data.js";
-import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, setMediaFault, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale, fxPerfOn, fxNativePerfOn, fxCanvasClipOn, fxAutoRatioMs, fxSharedAdd, fxSharedRemove, fxFrameIntervalMs, pushTriggerLog, fxFaultStopOn, fxFaultFrames, fxFaultLooseWarnOn } from "./settings.js";
+import { fxWarn, fxInfo, isBrowser, effectiveScale, effectiveOffset, effectiveAspect, fxPixelRatioCap, isAudioOff, isMediaDisabled, setMediaFault, fxFxEnabled, fxSfxScale, resolvedZIndex, fxAnimationAllowed, layerOverride, layoutBox, effectiveFlip, fxOpacityScale, fxAnimPaused, fxPaused, fxAddPauseListener, fxSetPanelOpen as fxSetPanelOpenState, fxPerfOn, fxNativePerfOn, fxCanvasClipOn, fxAutoRatioMs, fxSharedAdd, fxSharedRemove, fxFrameIntervalMs, pushTriggerLog, fxFaultStopOn, fxFaultFrames, fxFaultLooseWarnOn } from "./settings.js";
 import { progressBarBox, progressBarZ } from "./progress.js";
 import { startBgm, resolveAudioSrc } from "./audio.js";
 
@@ -12,6 +12,7 @@ let perfMode = false;
 let fxPanelOpenFlag = false;
 export function fxSetPanelOpen(open) {
 	fxPanelOpenFlag = !!open;
+	fxSetPanelOpenState(open);
 }
 // 每帧耗时统计（滚动平均 / 峰值 / 帧数）：诊断里显示
 export const fxFrameStats = { last: 0, avg: 0, max: 0, frames: 0, firstFrameMs: 0, verts: 0, layers: 0, anchor: "" };
@@ -1154,18 +1155,37 @@ export class SpinePlayer {
 		this.sfxAudios = [];
 	}
 
-	stop() {
-		if (this.requestId !== undefined) {
+	// keepQueue = true：内部「这一段播完了」的收尾——只收自己的层 / rAF / 音效，
+	// **保留队列与看门狗**，让排着队的下一条能接上（否则托管、连发等情况下排队的那条会被默默丢掉）。
+	// 不带参数 / false = 彻底停（用户点停止、关测试台、测试台强制播放、卸载）：队列 / 看门狗 / 接续定时器一起清。
+	stop(keepQueue) {
+		if (this.requestId !== undefined && this.requestId !== -1) {
 			cancelAnimationFrame(this.requestId);
+		}
+		if (this.tickFn) {
+			fxSharedRemove(this.tickFn);
 		}
 		this.requestId = undefined;
 		this.frameTime = undefined;
 		this.effectEndAt = 0;
+		this.pausedAt = 0;
 		for (const id of this.timers || []) {
 			clearTimeout(id);
 		}
-		if (this.tickFn) {
-			fxSharedRemove(this.tickFn);
+		if (this.drainTimer) {
+			clearTimeout(this.drainTimer);
+			this.drainTimer = null;
+		}
+		if (!keepQueue) {
+			// 停止 = 彻底停：队列 / 看门狗一起清，否则 500ms 后看门狗会把排队的下一条又播起来
+			if (this.queueWatchdog) {
+				clearTimeout(this.queueWatchdog);
+				this.queueWatchdog = null;
+			}
+			this.queue = [];
+			if (this.queueAnchors) {
+				this.queueAnchors.clear();
+			}
 		}
 		this.timers = [];
 		this.stopSfx();
@@ -1200,23 +1220,24 @@ export class SpinePlayer {
 		if (!this.queue.length || this.nodes.length) {
 			return;
 		}
-		const next = this.queue.shift();
-		const nextAnchor = this.queueAnchors ? this.queueAnchors.get(next) || null : null;
-		if (this.queueAnchors) {
-			this.queueAnchors.delete(next);
+		if (this.drainTimer) {
+			return; // 已经排了下一次接续
 		}
-		// 队列里取出的是一次新的播放，要清掉 600ms 去重标记
-		setTimeout(() => {
-			if (!this.nodes.length) {
-				this.lastPlayKey = "";
-				this.lastPlayTime = 0;
-				this.play(next, false, false, nextAnchor);
-			} else if (!this.queue.includes(next)) {
-				this.queue.unshift(next);
-				if (this.queueAnchors) {
-					this.queueAnchors.set(next, nextAnchor);
-				}
+		// 队列里的项到真开播时才出队（之前是倒数 80ms 内先 shift，一被 stop 就丢）
+		this.drainTimer = setTimeout(() => {
+			this.drainTimer = null;
+			if (this.nodes.length || !this.queue.length) {
+				return;
 			}
+			const next = this.queue.shift();
+			const nextAnchor = this.queueAnchors ? this.queueAnchors.get(next) || null : null;
+			if (this.queueAnchors) {
+				this.queueAnchors.delete(next);
+			}
+			// 队列里取出的是一次新的播放，要清掉 600ms 去重标记
+			this.lastPlayKey = "";
+			this.lastPlayTime = 0;
+			this.play(next, false, false, nextAnchor);
 		}, 80);
 	}
 
@@ -1361,7 +1382,51 @@ export class SpinePlayer {
 		}
 	}
 
+	// 页面隐藏 / 失焦：把帧循环停下来（回焦时 resumeLoop 续上），这段时间不计入动画时长
+	pauseLoop() {
+		if (this.requestId !== undefined) {
+			if (this.requestId !== -1) {
+				cancelAnimationFrame(this.requestId);
+			}
+			if (this.tickFn) {
+				fxSharedRemove(this.tickFn);
+			}
+			this.requestId = undefined;
+		}
+		this.frameTime = undefined;
+		// 只在真有一层在播时记暂停起点：没节点时记了没人消费，下次暂停的顺延量会从旧时间戳算起
+		if (!this.nodes.length) {
+			this.pausedAt = 0;
+			return;
+		}
+		if (!this.pausedAt) {
+			this.pausedAt = Date.now();
+		}
+	}
+	resumeLoop() {
+		if (!this.nodes.length) {
+			// 没有在播的层：把可能残留的暂停起点清掉（不然下次 pauseLoop 不会更新它）
+			this.pausedAt = 0;
+			return;
+		}
+		if (this.pausedAt) {
+			const gapMs = Date.now() - this.pausedAt;
+			if (this.effectEndAt) {
+				this.effectEndAt += gapMs;
+			}
+			this.pausedAt = 0;
+		}
+		if (this.requestId === undefined) {
+			this.scheduleNextFrame();
+		}
+	}
+
 	render(time) {
+		// 页面隐藏 / 失焦：帧循环停下来，不空转（回焦自动续上）
+		if (fxAnimPaused()) {
+			this.pauseLoop();
+			return;
+		}
 		// 录像回放按了暂停（_status.paused2 / paused）：特效跟着冻住 —— 不推进动画、不重绘；
 		// 帧时间对齐到当前，effectEndAt 顺延同样时长（不然暂停会把在播动画「到点收场」掉）
 		if (_status && _status.video && (_status.paused || _status.paused2)) {
@@ -1448,7 +1513,11 @@ export class SpinePlayer {
 		if (this.effectEndAt && Date.now() > this.effectEndAt) {
 			const hasLoop = this.nodes.some((node) => node.conf && node.conf.loop);
 			if (!hasLoop) {
-				this.stop();
+				// 这一段播完了：只收自己的层，排队里的下一条要接上（不能把队列清了）
+				this.stop(true);
+				if (this.queue.length) {
+					this.drainQueue();
+				}
 				return;
 			}
 			for (const node of this.nodes) {
@@ -1488,7 +1557,7 @@ export class SpinePlayer {
 			if (this.nodes.length) {
 				fxSharedAdd(this.tickFn || (this.tickFn = (time) => this.render(time)));
 			} else {
-				this.stop();
+				this.stop(true);
 			}
 			return;
 		}
@@ -1496,7 +1565,11 @@ export class SpinePlayer {
 		gl.clearColor(0, 0, 0, 0);
 		gl.clear(gl.COLOR_BUFFER_BIT);
 		if (!this.nodes.length) {
-			this.stop();
+			// 层已经空了（刚播完）：收尾但保留队列，接着播排队的下一条
+			this.stop(true);
+			if (this.queue.length) {
+				this.drainQueue();
+			}
 			return;
 		}
 		if (!this.glEnabledBlend) {
@@ -1943,35 +2016,48 @@ export class SpinePlayer {
 				this.requestId = requestAnimationFrame((timestamp) => this.render(timestamp));
 			}
 		} else {
-			this.stop();
+			// 收尾：保留队列（上面 drainQueue 可能已经排了下一段）
+			this.stop(true);
 		}
 	}
 
 	dispose() {
 		this.stop();
-		if (this.canvas && this.canvas.parentNode) {
-			this.canvas.parentNode.removeChild(this.canvas);
+		const webgl = this.webgl;
+		const gl = this.gl;
+		const canvas = this.canvas;
+		if (canvas && canvas.parentNode) {
+			canvas.parentNode.removeChild(canvas);
 		}
-		this.canvas = null;
-		this.gl = null;
-		this.webgl = null;
 		if (this.sizeObserver) {
 			this.sizeObserver.disconnect();
 			this.sizeObserver = null;
 		}
 		this.scene = null;
-		if (this.webgl) {
-			try {
-				const manager = this.webgl.assetManager;
-				if (manager && typeof manager.dispose === "function") {
-					manager.dispose();
-				}
-			} catch (error) {}
-		}
+		this.canvas = null;
+		this.gl = null;
+		this.webgl = null;
+		this.tickFn = null;
+		// 先把 assetManager 取出来再置空（以前先置空 webgl → 下面 if (this.webgl) 永远不成立，GL 资源没释放）
+		try {
+			const manager = webgl && webgl.assetManager;
+			if (manager && typeof manager.dispose === "function") {
+				manager.dispose();
+			}
+		} catch (error) {}
+		// 主动丢弃 GL 上下文（不等 GC），卸载后不再占着一块 WebGL
+		try {
+			const lose = gl && typeof gl.getExtension === "function" ? gl.getExtension("WEBGL_lose_context") : null;
+			if (lose && typeof lose.loseContext === "function") {
+				lose.loseContext();
+			}
+		} catch (error) {}
 		this.assets.clear();
 		this.skeletons.clear();
 		this.loading.clear();
 		this.failed.clear();
+		this.basePages.clear();
+		this.lastUsed.clear();
 	}
 }
 
@@ -1984,6 +2070,29 @@ const spinePlayerLow = new SpinePlayer();
 
 // 所有画布实例（一起 stop / dispose / 查节点用）
 export const fxPlayers = [spinePlayer, spinePlayerLow];
+
+// 结算收尾（src/settle.js）：撤掉常驻循环层；一次性动画继续放完（effectEndAt 到点自己收）
+export function stopFxLoopLayers() {
+	for (const player of fxPlayers) {
+		for (const node of player.nodes || []) {
+			if (node && node.conf && node.conf.loop && node.skeleton) {
+				node.skeleton.fxDone = true;
+			}
+		}
+	}
+}
+
+// 页面隐藏 / 失焦结束后把两块画布的帧循环续上
+if (isBrowser) {
+	fxAddPauseListener(() => {
+		if (fxPaused()) {
+			return;
+		}
+		for (const player of fxPlayers) {
+			player.resumeLoop();
+		}
+	});
+}
 
 // 按素材层级选画布：层级覆盖（测试台）优先，其次 FX_MEDIA.layer；<= 0 走低层级画布
 export function fxPlayerFor(mediaKey) {

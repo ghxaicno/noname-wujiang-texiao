@@ -26,6 +26,7 @@ export const FX_CFG = {
 	layerMap: "texfx_layerMap",
 	flipMap: "texfx_flipMap",
 	anchorDone: "texfx_anchorDone",
+	v2DefaultsDone: "texfx_v2DefaultsDone",
 	aspectMap: "texfx_aspectMap",
 	presets: "texfx_presets",
 	presetDefaultOnce: "texfx_presetDefaultOnce",
@@ -75,6 +76,43 @@ export function layoutBox(el) {
 	return { left, top, right: left + width, bottom: top + height, width, height };
 }
 
+
+// 文档缩放（手机 / 高分屏）：documentZoom ≠ 1 时引擎给 body 加了 transform: scale(zoom)，
+// 挂在 body 里的 position:fixed 元素用的是「局部坐标」= 视觉坐标 / zoom（气泡、可视区同理），
+// 所以 getBoundingClientRect() 量出来的值要先除一下再写回 left/top/width/height。
+export function fxDocZoom() {
+	const zoom = game && typeof game.documentZoom === "number" && game.documentZoom > 0 ? game.documentZoom : 1;
+	return zoom;
+}
+
+// 把一个元素量成「position:fixed（挂在 body 里）」能直接用的局部坐标矩形；量不到（太小）返回 null
+export function fxFixedRect(el) {
+	if (!el || typeof el.getBoundingClientRect !== "function") {
+		return null;
+	}
+	const rect = el.getBoundingClientRect();
+	if (!rect || rect.width < 8 || rect.height < 8) {
+		return null;
+	}
+	const zoom = fxDocZoom();
+	return {
+		left: rect.left / zoom,
+		top: rect.top / zoom,
+		right: rect.right / zoom,
+		bottom: rect.bottom / zoom,
+		width: rect.width / zoom,
+		height: rect.height / zoom,
+	};
+}
+
+// 可视区大小（同样是局部坐标）
+export function fxViewSize() {
+	const zoom = fxDocZoom();
+	return {
+		width: (typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 800) / zoom,
+		height: (typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 600) / zoom,
+	};
+}
 
 export const fxWarnings = [];
 
@@ -185,8 +223,7 @@ function savedAspects() {
 }
 
 export function effectiveAspect(mediaKey, axis) {
-	mediaKey = tuningKey(mediaKey);
-	const custom = savedAspects()[mediaKey];
+	const custom = savedAspects()[tuningKey(mediaKey)];
 	const value = custom && typeof custom[axis] === "number" ? custom[axis] : 1;
 	return value > 0 ? value : 1;
 }
@@ -419,6 +456,43 @@ export function resetActivePresetTables() {
 	return "cleared";
 }
 
+// 2.0 新默认值的一次性迁移：引擎只在配置键「不存在」时才套 init，
+// 所以 1.7 老安装已经把旧默认存进 lib.config 了（仍会是 全量预载 / 不回收 / 优化关 / 帧率不限）。
+// 这里只把「值仍等于 1.7 旧默认」的四个键改成 2.0 新默认，用户主动选过的其它值一律不动；只做一次。
+const V2_DEFAULT_MIGRATIONS = [
+	{ name: "preload", from: ["all"], to: "match" },
+	{ name: "idle", from: [false], to: true },
+	{ name: "perf", from: [false], to: true },
+	{ name: "fpsCap", from: ["off"], to: "f30" },
+];
+
+export function migrateV2Defaults() {
+	if (lib.config[FX_CFG.v2DefaultsDone]) {
+		return false;
+	}
+	let changed = false;
+	for (const item of V2_DEFAULT_MIGRATIONS) {
+		const key = FX_CFG[item.name];
+		const current = lib.config[key];
+		if (current === undefined || !item.from.includes(current)) {
+			continue;
+		}
+		lib.config[key] = item.to;
+		try {
+			game.saveConfig(key, item.to);
+		} catch (error) {}
+		changed = true;
+	}
+	lib.config[FX_CFG.v2DefaultsDone] = true;
+	try {
+		game.saveConfig(FX_CFG.v2DefaultsDone, true);
+	} catch (error) {}
+	if (changed) {
+		fxInfo("已把仍是 1.7 旧默认的设置项迁到 2.0 新默认（预加载素材 / 贴图闲置释放 / 性能优化 / 特效帧率上限）");
+	}
+	return changed;
+}
+
 export function migrateAnchorOverrides() {
 	if (lib.config[FX_CFG.anchorDone]) {
 		return false;
@@ -465,7 +539,7 @@ export function fxBgmScale() {
 export function fxIdleEnabled() {
 	const value = lib.config[FX_CFG.idle];
 	if (value === undefined) {
-		return false;
+		return true;
 	}
 	if (typeof value === "boolean") {
 		return value;
@@ -486,7 +560,8 @@ function savedHolds() {
 export function holdOverride(mediaKey) {
 	const value = savedHolds()[mediaKey];
 	const num = Number(value);
-	return Number.isFinite(num) && num >= 0 ? num : null;
+	// 与 saveHold 同一个上限（20 秒）：手改配置 / 导入来的极大值不会把对局卡住
+	return Number.isFinite(num) && num >= 0 ? Math.min(num, 20) : null;
 }
 
 export function saveHold(mediaKey, seconds) {
@@ -542,13 +617,17 @@ export function fxKeepCount() {
 }
 
 export function preloadMode() {
+	// 手机（touchscreen）固定「仅参战武将」：全量预载解码贴图约 1.7 GB，手机内存扛不住
 	const value = lib.config[FX_CFG.preload];
+	if (lib.config.touchscreen && value !== false && value !== "off") {
+		return "match";
+	}
 	if (value === false || value === "off") {
 		return "off";
 	}
 	if (value === undefined) {
-		// 未设时的默认：手机默认「仅参战武将」（省内存）；电脑默认「全部」
-		return lib.config.touchscreen ? "match" : "all";
+		// 未设时的默认：仅参战武将（省内存）
+		return "match";
 	}
 	if (value === "all" || value === true) {
 		return "all";
@@ -567,10 +646,10 @@ function savedScales() {
 }
 
 export function effectiveScale(mediaKey) {
-	mediaKey = tuningKey(mediaKey);
+	// 基础值始终取素材自己的（如 smc_jimie_bar 的 scale: 1.3）；只有测试台的覆盖值才走跟随别名
 	const conf = FX_MEDIA[mediaKey];
 	const base = conf && typeof conf.scale === "number" ? conf.scale : 1;
-	const custom = savedScales()[mediaKey];
+	const custom = savedScales()[tuningKey(mediaKey)];
 	return typeof custom === "number" && custom > 0 ? custom : base;
 }
 
@@ -697,11 +776,10 @@ function savedOffsets() {
 }
 
 export function effectiveOffset(mediaKey, axis) {
-	mediaKey = tuningKey(mediaKey);
 	const conf = FX_MEDIA[mediaKey];
 	const key = axis === "y" ? "offsetY" : "offsetX";
 	const base = conf && typeof conf[key] === "number" ? conf[key] : 0;
-	const custom = savedOffsets()[mediaKey];
+	const custom = savedOffsets()[tuningKey(mediaKey)];
 	if (custom && typeof custom[axis] === "number") {
 		return custom[axis];
 	}
@@ -773,8 +851,7 @@ function flipOverride(mediaKey) {
 }
 
 export function effectiveFlip(mediaKey) {
-	mediaKey = tuningKey(mediaKey);
-	const custom = flipOverride(mediaKey);
+	const custom = flipOverride(tuningKey(mediaKey));
 	if (custom !== null) {
 		return custom;
 	}
@@ -823,9 +900,10 @@ export function fxSelfOnly() {
 }
 
 // 全局不透明度倍率（百分比，默认 100 → 1.0；叠在素材自己的 opacity / fadeTo 之上）
-// 性能优化开关（设置项「性能优化」，默认关）
+// 性能优化开关（设置项「性能优化」，默认开）
 export function fxPerfOn() {
-	return !!lib.config[FX_CFG.perf];
+	const value = lib.config[FX_CFG.perf];
+	return value === undefined ? true : !!value; // 默认开（纯省开销优化）
 }
 
 // 原生性能开关（设置项「原生性能」，默认关）
@@ -850,10 +928,11 @@ export function fxThrottleMs() {
 	return Number.isFinite(value) && value > 0 ? Math.min(value, 60) * 1000 : 0;
 }
 
-// 特效帧率上限：两帧之间至少隔多少 ms（0 = 不限）；只限骨骼画布
+// 特效帧率上限：两帧之间至少隔多少 ms（0 = 不限）；骨骼画布与进度条覆盖层共用
 export function fxFrameIntervalMs() {
 	const value = lib.config[FX_CFG.fpsCap];
-	const cap = value === "f60" ? 60 : value === "f45" ? 45 : value === "f30" ? 30 : 0;
+	// 未设时默认 30（常驻循环层不再按屏幕刷新率空转）；显式选「不限 off」才是 0
+	const cap = value === "off" ? 0 : value === "f60" ? 60 : value === "f45" ? 45 : 30;
 	return cap > 0 ? 1000 / cap : 0;
 }
 
@@ -873,6 +952,46 @@ export function fxFaultFrames() {
 export function fxFaultLooseWarnOn() {
 	const value = lib.config[FX_CFG.faultLoose];
 	return value === undefined ? true : !!value;
+}
+
+// —— 暂停状态（页面隐藏 / 窗口失焦）与测试台面板开关 ——
+// 隐藏 / 失焦时各帧循环不再往 rAF 排队（回焦再续上）；测试台开着时不被「结算」挡住
+const fxPauseFlags = { hidden: false, blur: false };
+const fxPauseListeners = new Set();
+export function fxSetPauseFlag(name, value) {
+	const next = !!value;
+	if (!(name in fxPauseFlags) || fxPauseFlags[name] === next) {
+		return;
+	}
+	fxPauseFlags[name] = next;
+	for (const fn of Array.from(fxPauseListeners)) {
+		try {
+			fn();
+		} catch (error) {}
+	}
+}
+export function fxPaused() {
+	return fxPauseFlags.hidden || fxPauseFlags.blur;
+}
+export function fxAddPauseListener(fn) {
+	if (typeof fn === "function") {
+		fxPauseListeners.add(fn);
+	}
+}
+export function fxRemovePauseListener(fn) {
+	fxPauseListeners.delete(fn);
+}
+let fxPanelOpen = false;
+export function fxSetPanelOpen(open) {
+	fxPanelOpen = !!open;
+}
+export function fxPanelOpenNow() {
+	return fxPanelOpen;
+}
+// 帧循环要不要暂停：页面隐藏 / 失焦（回焦由监听续上）
+export function fxAnimPaused() {
+	// 结算后的收尾不走帧循环：src/settle.js 在 game.over 时把循环层撤掉（一次性动画让它自己播完）
+	return fxPaused();
 }
 
 // 多块画布 / 覆盖层共用一个 rAF 调度

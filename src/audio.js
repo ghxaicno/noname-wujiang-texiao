@@ -2,7 +2,7 @@
 import { lib, game, ui } from "../../../noname.js";
 import { isBrowser, fxWarn, fxBgmScale } from "./settings.js";
 
-// ===== 背景音接管：特效期间用扩展 BGM 替换游戏本体 BGM，阵亡/对局结束后交还 =====
+// ===== 背景音接管：特效期间用扩展 BGM 替换游戏本体 BGM；阵亡 / 对局结束（game.over）/ 关总开关 / 开静音时交还 =====
 let bgmFadeTimer = null;
 
 const bgmState = {
@@ -127,7 +127,7 @@ export function startBgm(src, loop) {
 			stopBgm();
 		});
 		if (!bgmState.checkTimer) {
-			// 只做音量同步：对局结束后不交还本体 BGM（保留特效 BGM 继续播放）
+			// 只做音量同步；对局结束交还本体 BGM 在游戏结束钩子里做（src/settle.js）
 			bgmState.checkTimer = setInterval(syncBgmVolume, 1000);
 		}
 	};
@@ -217,6 +217,10 @@ export function stopBgm() {
 			Promise.resolve(host.play()).catch(() => {});
 		}
 	}
+	// 交还后清掉保存的本体 BGM 状态，下一次接管重新记
+	bgmState.savedSrc = "";
+	bgmState.savedTime = 0;
+	bgmState.savedPlaying = false;
 }
 
 // 广播停背景音：函数体只能访问 window

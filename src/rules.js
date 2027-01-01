@@ -48,7 +48,7 @@ export const FX_RULES = [
 		// 选项式 media 无法静态推导，预载时直接声明可能用到的键
 		preload: ["szy_huo", "szy_shui"],
 	},
-	// 势周瑜「雄姿」艺术字换色：选项选完、content 把形态写进 storage 之后立刻刷一次（不等 500ms 轮询）
+	// 势周瑜「雄姿」艺术字换色：选项选完、content 把形态写进 storage 之后立刻刷一次（不等 600ms 心跳）
 	{
 		id: "tex_fx_szy_xiongzi_art",
 		char: ["pot_zhouyu"],
@@ -400,6 +400,117 @@ export const FX_RULES = [
 // 3) C2 卡牌规则：不写 skill，用 card / cardType / nature 筛牌（省略 point = useCard）
 export const CUSTOM_RULE_FIELDS = ["id", "char", "skill", "point", "media", "preload", "once", "stopBgm", "keepPrevious", "events", "role", "firstDo", "option", "card", "cardType", "nature"];
 
+function isRuleObject(value) {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function isRuleNameList(value) {
+	const list = Array.isArray(value) ? value : [value];
+	return list.every((item) => typeof item === "string" && item);
+}
+// 内置规则自己用掉的 id（外部规则写重名只会被 activeRules 去重跳过，不算抢人家技能）
+let builtinRuleIdsCache = null;
+function builtinRuleIds() {
+	if (!builtinRuleIdsCache) {
+		builtinRuleIdsCache = new Set();
+		for (const rule of FX_RULES) {
+			try {
+				builtinRuleIdsCache.add(ruleSkillId(rule));
+			} catch (error) {}
+		}
+	}
+	return builtinRuleIdsCache;
+}
+
+// 单条外部规则校验：只认白名单字段，逐个查类型 / 结构（以前不查 → point 写数字会在建 trigger 时抛错，把整套规则一起搞挂）
+export function validateRuleEntry(raw) {
+	if (!isRuleObject(raw)) {
+		return { rule: null, errors: ["不是对象"] };
+	}
+	const errors = [];
+	const rule = {};
+	for (const key of Object.keys(raw)) {
+		if (!CUSTOM_RULE_FIELDS.includes(key)) {
+			errors.push(`不认识的字段 ${key}（只支持：${CUSTOM_RULE_FIELDS.join(" / ")}）`);
+			continue;
+		}
+		rule[key] = raw[key];
+	}
+	if (rule.id !== undefined && typeof rule.id !== "string" && typeof rule.id !== "number") {
+		errors.push("id 要是字符串");
+	}
+	// 显式写 id 时不能跟引擎 / 其它扩展的技能重名（重装会顶掉人家，卸载还会把它删掉）
+	if (rule.id !== undefined && (typeof rule.id === "string" || typeof rule.id === "number")) {
+		const existing = lib && lib.skill ? lib.skill[ruleSkillId(rule)] : null;
+		if (existing && !existing.__texfx && !builtinRuleIds().has(ruleSkillId(rule))) {
+			errors.push(`id ${ruleSkillId(rule)} 与已有技能重名（引擎或其它扩展的技能；换一个 id，或不写 id 让系统自动生成）`);
+		}
+	}
+	if (rule.char !== undefined && !isRuleNameList(rule.char)) {
+		errors.push("char 要是武将名（字符串或字符串数组）");
+	}
+	if (rule.skill !== undefined && typeof rule.skill !== "string") {
+		errors.push("skill 要是字符串");
+	}
+	if (rule.point !== undefined && typeof rule.point !== "string") {
+		errors.push("point 要是引擎事件名（字符串），如 After / costAfter / useCard");
+	}
+	if (rule.media !== undefined && (typeof rule.media !== "string" || !FX_MEDIA[rule.media])) {
+		errors.push(`media 要是已配置的素材键（${rule.media} 不存在）`);
+	}
+	if (rule.preload !== undefined && (!Array.isArray(rule.preload) || !rule.preload.every((key) => typeof key === "string" && FX_MEDIA[key]))) {
+		errors.push("preload 要是已配置素材键的数组");
+	}
+	for (const key of ["once", "stopBgm", "keepPrevious", "firstDo"]) {
+		if (rule[key] !== undefined && typeof rule[key] !== "boolean") {
+			errors.push(`${key} 要是 true / false`);
+		}
+	}
+	if (rule.events !== undefined && (!Array.isArray(rule.events) || !rule.events.every((name) => typeof name === "string" && name))) {
+		errors.push("events 要是引擎事件名数组");
+	}
+	if (rule.role !== undefined && typeof rule.role !== "string") {
+		errors.push("role 要是字符串（player / source / target…）");
+	}
+	if (rule.card !== undefined && !isRuleNameList(rule.card)) {
+		errors.push("card 要是牌名（字符串或字符串数组）");
+	}
+	if (rule.cardType !== undefined && typeof rule.cardType !== "string") {
+		errors.push("cardType 要是字符串（basic / trick / equip）");
+	}
+	if (rule.nature !== undefined && typeof rule.nature !== "string") {
+		errors.push("nature 要是字符串（fire / thunder）");
+	}
+	if (rule.option !== undefined) {
+		const option = rule.option;
+		if (!isRuleObject(option) || typeof option.key !== "string" || !option.key || !isRuleObject(option.map)) {
+			errors.push("option 要是 { key: 结果字段名, map: { 取值: 素材键 } }");
+		} else if (!Object.values(option.map).every((key) => typeof key === "string" && FX_MEDIA[key])) {
+			errors.push("option.map 的值要是已配置的素材键");
+		}
+	}
+	return { rule: errors.length ? null : rule, errors };
+}
+
+// 校验整张外部规则表（测试台保存前跑一次，加载时再跑一次）：errors 非空就整表不保存
+export function validateCustomRules(input) {
+	if (!Array.isArray(input)) {
+		return { rules: [], errors: ["规则表要是一个 JSON 数组"] };
+	}
+	const rules = [];
+	const errors = [];
+	input.forEach((raw, index) => {
+		const checked = validateRuleEntry(raw);
+		if (checked.errors.length) {
+			for (const message of checked.errors) {
+				errors.push(`第 ${index + 1} 条：${message}`);
+			}
+			return;
+		}
+		rules.push(checked.rule);
+	});
+	return { rules, errors };
+}
+
 // C2：卡牌规则 —— 不写 skill，用 card / cardType / nature 筛牌
 function isCardRule(rule) {
 	return !!(rule && (rule.card !== undefined || rule.cardType !== undefined || rule.nature !== undefined));
@@ -482,19 +593,14 @@ export function activeRules() {
 		add(filled);
 	}
 	readCustomRuleList().forEach((raw, index) => {
-		if (!raw || typeof raw !== "object") {
-			fxWarn("外部规则表第", index + 1, "条不是对象，已跳过");
+		const checked = validateRuleEntry(raw);
+		if (checked.errors.length) {
+			fxWarn(`外部规则表第 ${index + 1} 条有错，已跳过：`, checked.errors.join("；"));
 			return;
 		}
-		const clean = {};
-		for (const key of Object.keys(raw)) {
-			if (CUSTOM_RULE_FIELDS.includes(key)) {
-				clean[key] = raw[key];
-			}
-		}
-		const filled = fillRuleDefaults(clean);
+		const filled = fillRuleDefaults(checked.rule);
 		if (!filled) {
-			fxWarn("外部规则表第", index + 1, "条缺少 skill / card 或 media，已跳过");
+			fxWarn(`外部规则表第 ${index + 1} 条缺少 skill / card 或 media，已跳过`);
 			return;
 		}
 		add(filled);
@@ -531,7 +637,8 @@ export function ruleSkillId(rule) {
 // After/End/Begin/Before -> 直接接在技能事件名后面；其他值当作完整引擎事件名
 function ruleTriggerName(rule) {
 	const skill = rule.skill;
-	const point = rule.point || "After";
+	// point 不是字符串（脏数据 / 外部规则写错）时回落到 After，不让 ruleTriggerName 抛错把整套规则带挂
+	const point = typeof rule.point === "string" && rule.point ? rule.point : "After";
 	if (!skill) {
 		// 卡牌规则没有 skill：point 本身就是引擎事件名（默认 useCard）
 		return point;

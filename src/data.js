@@ -108,7 +108,7 @@ export const FX_MEDIA = {
 
 	// —— 手杀曹髦（决进 5.67s / 阵亡 12.8s，阵亡只停 1s 以免卡住宿死流程）——
 	cm_juejin: { type: "spine", dir: "手杀曹髦_决进", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 5670, audio: "ext:武将特效/audio/skill/手杀曹髦_决进_音效.mp3", extra: [], disableMask: false }, // 决进：条带已并入主体骨架（合并版 8 页 / 699 骨 / 258 槽），不再有单独的条带层
-	cm_zhenwang: { type: "spine", dir: "手杀曹髦_阵亡", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 1000, disableMask: false },
+	cm_zhenwang: { type: "spine", dir: "手杀曹髦_阵亡", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 2000, disableMask: false }, // duration 2000 - 1s = 实际停顿 1 秒（注释说的「只停 1s」）
 
 	// —— 玄司马昭（昭凶全屏演出 3.33s）——
 	xzsz_zhaoxiong: { type: "spine", dir: "玄司马昭_昭凶", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 3330, audio: "ext:武将特效/audio/skill/玄司马昭_昭凶_音效.mp3", disableMask: false },
@@ -139,14 +139,14 @@ export const FX_MEDIA = {
 	smc_jimie: { type: "spine", dir: "手杀神马超_寂灭", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 5830, disableMask: false },
 	// 霆威：play1 → then play2 定格；只在目标真的被横置（link 事件发生）时播
 	smc_tingwei: { type: "spine", dir: "手杀神马超_霆威", action: "play1", skelType: "json", fit: "cover", scale: 1, duration: 0, anchor: "player", disableMask: false },
-	// 霆威·定格单帧（play2）：一直浮在被横置的目标将面上（loop；handfx 的 500ms 轮询按「目标还横着没」增减）
+	// 霆威·定格单帧（play2）：一直浮在被横置的目标将面上（loop；handfx 的 600ms 轮询按「目标还横着没」增减）
 	smc_tingwei_hold: { type: "spine", dir: "手杀神马超_霆威_定格", action: "play2", framingAction: "play1", skelType: "json", fit: "cover", scale: 1, duration: 0, loop: true, anchor: "player", disableMask: false },
 	// 驭雳②：受到雷电伤害、免伤时
 	smc_huixue: { type: "spine", dir: "手杀神马超_驭雳免伤", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 0, anchor: "player", disableMask: false },
 	// 驭雳①：他造成的伤害（改成雷电 / +1）→ 两条雷杀受击一起播（2 为 1 的 extra）；层级压到将面下
 	smc_leisha1: { type: "spine", dir: "手杀神马超_驭雳雷杀1", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 0, extra: "smc_leisha2", anchor: "player", layer: -1, disableMask: false },
 	smc_leisha2: { type: "spine", dir: "手杀神马超_驭雳雷杀2", action: "play", skelType: "json", fit: "cover", scale: 1, duration: 0, anchor: "player", layer: -1, follow: "smc_leisha1", disableMask: false },
-	// 神马超：寂灭光柱——一直浮在「霓」进度条上（loop；锚点 progressBar = 进度条那块位置；管理在 handfx 500ms 轮询里）
+	// 神马超：寂灭光柱——一直浮在「霓」进度条上（loop；锚点 progressBar = 进度条那块位置；管理在 handfx 600ms 轮询里）
 	// fit: cover（填满条高 → 比进度条宽，才看得到；contain 时只有条那么宽、被 2D 进度条完全盖住）
 	// scale 1.3：光柱素材自身带透明边，×1.3 才包得住整条进度条（长度多于条高）
 	smc_jimie_bar: { type: "spine", dir: "神马超_寂灭柱", action: "play", skelType: "json", fit: "cover", scale: 1.3, duration: 0, loop: true, anchor: "progressBar", disableMask: false },
@@ -368,6 +368,6 @@ export function fxLayerOf(mediaKey) {
 	return 0;
 }
 
-// 扩展版本（改这里 + info.json 的 version，两处必须一致）
-// 1.10 = 录像回放特效 / 谋吕布 / 新势赵云；改版本号时同步 info.json 的 version
-export const FX_VERSION = "1.10";
+// 扩展版本（改这里 + info.json 的 version + assets.manifest.json 的 version，三处必须一致）
+// 2.0 = 正式版（整体修复版）：不再带时间戳；发仓库的包另外单独编号
+export const FX_VERSION = "2.0";

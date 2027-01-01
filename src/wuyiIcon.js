@@ -3,7 +3,8 @@
 // 轮询：自己不 setInterval —— 由 handfx.js 的 600ms 心跳调 refreshWuyiIconNow()
 // 回放里这个 storage 不会重建 → 靠录制时记的档位事件（skill 视频 op → tex_fx_video → wuyiLevel）
 import { game, _status } from "../../../noname.js";
-import { isBrowser, fxWarn, fxFxEnabled, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride } from "./settings.js";
+import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, fxFixedRect, fxViewSize } from "./settings.js";
+import { fxLayerVisible } from "./presence.js";
 import { FX_IMAGE } from "./data.js";
 import { recordFxVideoOp } from "./media.js";
 
@@ -64,11 +65,8 @@ function popIn(node) {
 
 function avatarRect(player) {
 	const avatar = player && player.node && player.node.avatar ? player.node.avatar : null;
-	const r = avatar && avatar.getBoundingClientRect ? avatar.getBoundingClientRect() : null;
-	if (r && r.width >= 8 && r.height >= 8) {
-		return r;
-	}
-	return null;
+	// 换算成 body 局部坐标（documentZoom ≠ 1 时 body 被 scale，position:fixed 会再缩放一次）
+	return fxFixedRect(avatar);
 }
 
 // 画到 level 档（0 = 不显示）；forcedRect 不给就按传入玩家量武将牌
@@ -120,14 +118,8 @@ function applyLevel(level, player, forcedRect) {
 }
 
 function levelOf(player) {
-	if (!player) {
-		return 0;
-	}
-	const names = [player.name, player.name1, player.name2];
-	if (!names.includes(WUYI_CHAR)) {
-		return 0;
-	}
-	if (typeof player.hasSkill === "function" && !player.hasSkill(WUYI_SKILL)) {
+	// 四条统一：武将名 + 拥有武翊 + 未阵亡 + 对局进行中
+	if (!fxLayerVisible(player, WUYI_CHAR, WUYI_SKILL)) {
 		return 0;
 	}
 	const used = player.storage && player.storage[WUYI_STORAGE];
@@ -141,11 +133,12 @@ function previewRect() {
 	if (r) {
 		return r;
 	}
-	const vw = window.innerWidth || 800;
-	const vh = window.innerHeight || 600;
+	const view = fxViewSize();
+	const vw = view.width;
+	const vh = view.height;
 	const w = Math.max(110, Math.round(Math.min(vw, vh) * 0.28));
 	const h = Math.round(w * 1.35);
-	return { left: vw / 2 - w / 2, top: vh / 2 - h / 2, width: w, height: h, right: vw / 2 + w / 2 };
+	return { left: vw / 2 - w / 2, top: vh / 2 - h / 2, width: w, height: h, right: vw / 2 + w / 2, bottom: vh / 2 + h / 2 };
 }
 
 function wuyiIconTick() {
@@ -155,7 +148,9 @@ function wuyiIconTick() {
 	try {
 		// 录像回放：storage 不重建 → 只用录下来的档位（回放结束撤掉）
 		if (_status && _status.video) {
-			applyLevel(_status.over ? 0 : wuyiLevelReplay, game && game.me);
+			// 回放也走总开关 / 单条开关 / 低配门控（跟骨骼特效一致）
+			const replayOff = _status.over || !fxFxEnabled() || !fxAnimationAllowed() || isMediaDisabled(WUYI_KEY);
+			applyLevel(replayOff ? 0 : wuyiLevelReplay, game && game.me);
 			return;
 		}
 		if (!fxFxEnabled()) {
@@ -218,7 +213,17 @@ export function startWuyiIconWatcher() {
 	wuyiIconTick();
 }
 
+// 结算收尾（src/settle.js）：把徽记从画面上收掉
+export function clearWuyiIcon() {
+	removeIcon();
+	currentLevel = 0;
+}
+
 export function stopWuyiIconWatcher() {
 	removeIcon();
 	currentLevel = 0;
+	// 回放 / 预览标志一并复位
+	wuyiPreviewOn = false;
+	wuyiLevelReplay = 0;
+	lastRecordedLevel = -1;
 }

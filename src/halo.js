@@ -1,7 +1,8 @@
 // 曹髦「向死存魏」光环图标：决进发动后（awakenedSkills 含 mbjuejin）在本人武将牌上方挂一个小图标
 // 点一下弹说明气泡（照手杀：半透明黑底 + 白字）。纯展示，不动游戏逻辑。
 import { game, _status } from "../../../noname.js";
-import { isBrowser, fxFxEnabled, fxWarn, effectiveScale, effectiveOffset, effectiveAspect, isMediaDisabled, layerOverride } from "./settings.js";
+import { isBrowser, fxFxEnabled, fxAnimationAllowed, fxWarn, effectiveScale, effectiveOffset, effectiveAspect, isMediaDisabled, layerOverride, fxFixedRect, fxViewSize } from "./settings.js";
+import { fxIsChar, fxGameRunning } from "./presence.js";
 import { FX_IMAGE } from "./data.js";
 import { recordFxVideoOp } from "./media.js";
 
@@ -40,11 +41,14 @@ function haloWanted(player) {
 	if (!player) {
 		return false;
 	}
-	const names = [player.name, player.name1, player.name2];
-	if (!names.includes(HALO_CHAR)) {
+	if (!fxIsChar(player, HALO_CHAR)) {
 		return false;
 	}
-	// 注意：**不判阵亡** —— 手杀里曹髦死了光环还在（除非有新光环顶掉）
+	// 结算后（或者回放里）不显示
+	if (!fxGameRunning()) {
+		return false;
+	}
+	// 注意：**不判阵亡** —— 手杀里曹髦死了光环还在（唯一显式豁免，仅对局进行中有效）
 	const awakened = player.awakenedSkills || [];
 	return awakened.includes(HALO_SKILL);
 }
@@ -74,11 +78,11 @@ function makeNode(player) {
 }
 
 function placeNode(player, entry, forcedRect) {
-	// 用 getBoundingClientRect（视觉坐标）：position:fixed 直接对得上，手机 / 缩放也不用换算
 	// 手机版 #me 整块比武将牌大得多（手牌区等也在里面）→ 先取武将框里的头像节点（跟 spine 的 self 锚点同一套），没有才退回去量 player
+	// 坐标要换算成 body 局部坐标：documentZoom ≠ 1 时 body 带 transform: scale，position:fixed 会被再缩放一次
 	const avatar = player && player.node && player.node.avatar ? player.node.avatar : null;
 	const target = avatar || player;
-	const rect = forcedRect || (target && target.getBoundingClientRect ? target.getBoundingClientRect() : null);
+	const rect = forcedRect || fxFixedRect(target);
 	const usable = !!(rect && rect.width >= 8 && rect.height >= 8);
 	if (usable) {
 		// 测试台调参：尺寸（倍率）、比例（宽 / 高各自）、位置（偏移，单位 = 武将框宽 / 高，+x 右 / +y 上）
@@ -116,8 +120,9 @@ function placeNode(player, entry, forcedRect) {
 	const tipH = entry.tip.offsetHeight || 64;
 	entry.tip.style.display = wasShown ? "block" : "none";
 	entry.tip.style.visibility = "";
-	const vw = window.innerWidth || 800;
-	const vh = window.innerHeight || 600;
+	const view = fxViewSize();
+	const vw = view.width;
+	const vh = view.height;
 	let cx = entry.left + entry.w / 2;
 	cx = Math.max(tipW / 2 + 6, Math.min(vw - tipW / 2 - 6, cx));
 	let ty = entry.top - 6;
@@ -155,15 +160,16 @@ function haloClear() {
 function previewRect() {
 	const me = game && game.me;
 	const avatar = me && me.node && me.node.avatar ? me.node.avatar : null;
-	const r = avatar && avatar.getBoundingClientRect ? avatar.getBoundingClientRect() : null;
-	if (r && r.width >= 8 && r.height >= 8) {
+	const r = fxFixedRect(avatar);
+	if (r) {
 		return r;
 	}
-	const vw = window.innerWidth || 800;
-	const vh = window.innerHeight || 600;
+	const view = fxViewSize();
+	const vw = view.width;
+	const vh = view.height;
 	const w = Math.max(110, Math.round(Math.min(vw, vh) * 0.28));
 	const h = Math.round(w * 1.35);
-	return { left: vw / 2 - w / 2, top: vh / 2 - h / 2, width: w, height: h };
+	return { left: vw / 2 - w / 2, top: vh / 2 - h / 2, right: vw / 2 + w / 2, bottom: vh / 2 + h / 2, width: w, height: h };
 }
 
 function haloTick() {
@@ -173,7 +179,9 @@ function haloTick() {
 	try {
 		// 录像回放：条件判不出来（awakenedSkills 没进录像）——只照录下的开/关事件挂/撤；回放结束撤掉
 		if (_status && _status.video) {
-			if (_status.over || !haloReplayOn) {
+			// 回放也走总开关 / 单条开关 / 低配门控（跟骨骼特效一致）
+			const replayOff = _status.over || !haloReplayOn || !fxFxEnabled() || !fxAnimationAllowed() || isMediaDisabled(HALO_KEY);
+			if (replayOff) {
 				for (const player of Array.from(haloNodes.keys())) {
 					removeNode(player);
 				}
@@ -225,6 +233,11 @@ function haloTick() {
 	}
 }
 
+// 结算收尾（src/settle.js）：把光环节点从画面上撤掉
+export function clearHaloNodes() {
+	haloClear();
+}
+
 // 测试台预览（跟进度条预览一个套路：点那条就来，换别的预览 / 关面板就收）
 export function showHaloPreview() {
 	haloPreviewOn = true;
@@ -259,5 +272,8 @@ export function stopHaloWatcher() {
 		clearInterval(haloTimer);
 		haloTimer = null;
 	}
+	// 回放 / 预览标志一并复位（以前停止后还留着重放开了的状态）
+	haloPreviewOn = false;
+	haloReplayOn = false;
 	haloClear();
 }

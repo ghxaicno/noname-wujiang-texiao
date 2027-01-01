@@ -8,6 +8,7 @@ import { recordFxVideoOp } from "./media.js";
 import { setHaloReplay } from "./halo.js";
 import { setSmcLockedReplay, setBarActiveReplay } from "./progress.js";
 import { refreshWuyiIconNow, setWuyiLevelReplay } from "./wuyiIcon.js";
+import { fxIsChar, fxLayerVisible, fxGameRunning } from "./presence.js";
 
 // 本体版势赵云（武翊 potwuyi）
 const HAND_CHAR = "pot_zhaoyun";
@@ -48,7 +49,7 @@ let kuangguSince = 0;
 // 第一次看到「使命成功」标记（storage.potkuanggu）的时间戳（0 = 还没成功）
 let kuangguReadyAt = 0;
 
-// —— 霆威·定格单帧：记录当前被霆威横置的目标（rules 触发时调 setTingweiHold），由 500ms 轮询挂/撤 ——
+// —— 霆威·定格单帧：记录当前被霆威横置的目标（rules 触发时调 setTingweiHold），由 600ms 心跳挂/撤 ——
 const HOLD_MEDIA = "smc_tingwei_hold";
 let holdTarget = null;
 let holdSince = 0;
@@ -57,7 +58,7 @@ let holdDelayTimer = null;
 export function setTingweiHold(player) {
 	holdTarget = player || null;
 	holdSince = Date.now();
-	// 不等 500ms 轮询：play1 快播完（≈ 850ms）时直接拉一次 tick，把定格接上（不空一段）
+	// 不等 600ms 心跳：play1 快播完（≈ 850ms）时直接拉一次 tick，把定格接上（不空一段）
 	if (holdDelayTimer) {
 		clearTimeout(holdDelayTimer);
 	}
@@ -142,11 +143,8 @@ function xiongziMediaKey(player) {
 	if (!player) {
 		return null;
 	}
-	const names = [player.name, player.name1, player.name2];
-	if (!names.some((name) => typeof name === "string" && name === XZ_CHAR)) {
-		return null;
-	}
-	if (typeof player.isDead === "function" && player.isDead()) {
+	// 统一口径：势周瑜 + 未阵亡 + 对局进行中（艺术字不绑技能）
+	if (!fxIsChar(player, XZ_CHAR) || !fxGameRunning() || (typeof player.isDead === "function" && player.isDead())) {
 		return null;
 	}
 	const storage = player.storage || {};
@@ -164,8 +162,7 @@ function kuangguReady(player) {
 	if (!player) {
 		return false;
 	}
-	const names = [player.name, player.name1, player.name2];
-	if (!names.some((name) => typeof name === "string" && name === KGG_CHAR)) {
+	if (!fxIsChar(player, KGG_CHAR) || !fxGameRunning()) {
 		return false;
 	}
 	if (typeof player.isDead === "function" && player.isDead()) {
@@ -174,13 +171,13 @@ function kuangguReady(player) {
 	return !!(player.storage && player.storage.potkuanggu);
 }
 
+// 手牌区龙鳞 / 框粒子：势赵云 + 拥有武翊 + 未阵亡 + 对局进行中 + 已集齐 4 个基本牌名
 function handCondition() {
 	const player = game.me;
 	if (!player) {
 		return false;
 	}
-	const names = [player.name, player.name1, player.name2];
-	if (!names.some((name) => typeof name === "string" && name === HAND_CHAR)) {
+	if (!fxLayerVisible(player, HAND_CHAR, "potwuyi")) {
 		return false;
 	}
 	const used = player.storage && player.storage[HAND_STORAGE];
@@ -229,7 +226,7 @@ function handTick() {
 		dropLayer(HAND_MEDIA);
 	}
 	// —— 框粒子（击杀后常驻）：本地玩家不再满足条件（换局 / 无 4 牌名 / 阵亡）就撤掉 ——
-	const keepParticle = enabled && me && ready && !(typeof me.isDead === "function" && me.isDead());
+	const keepParticle = enabled && me && ready;
 	if (!keepParticle) {
 		dropLayer(FRAME_MEDIA);
 	}
@@ -238,6 +235,7 @@ function handTick() {
 	const holdAlive =
 		enabled &&
 		holdTarget &&
+		fxGameRunning() &&
 		!isMediaDisabled(HOLD_MEDIA) &&
 		!(typeof holdTarget.isLinked === "function" && !holdTarget.isLinked()) &&
 		!(typeof holdTarget.isDead === "function" && holdTarget.isDead());
@@ -302,12 +300,11 @@ function handTick() {
 		dropLayer(KGG_MEDIA_IN);
 		dropLayer(KGG_MEDIA_HOLD);
 	}
-	// —— 手杀神马超：寂灭光柱（本机是神马超且没阵亡就一直播，跟着进度条位置跑）——
-	const smcNames = me ? [me.name, me.name1, me.name2] : [];
+	// —— 手杀神马超：寂灭光柱（本机是神马超 + 还有霆威技能 + 未阵亡 + 对局进行中 + 满格；跟着进度条位置跑）——
 	const smcBarOn =
 		enabled &&
-		smcNames.includes(SMC_CHAR) &&
-		!(me && typeof me.isDead === "function" && me.isDead()) &&
+		!!me &&
+		fxLayerVisible(me, SMC_CHAR, "tingwei") &&
 		me.countMark("tingwei") >= FX_SMC_FULL;
 	if (smcBarOn && !isMediaDisabled(SMC_JIMIE_BAR)) {
 		if (!nodesOfKey(SMC_JIMIE_BAR).length) {
@@ -337,7 +334,7 @@ export function startHandFxWatcher() {
 	}
 }
 
-// 雄姿选完选项（形态已写进 storage）后立刻刷一次，不等 500ms 轮询
+// 雄姿选完选项（形态已写进 storage）后立刻刷一次，不等 600ms 心跳
 // 事件驱动：规则触发时由外部立即刷一次（2s 的 setInterval 只作兜底）
 export function refreshHandFxNow() {
 	try {
@@ -377,5 +374,7 @@ export function stopHandFxWatcher() {
 		kuangguReadyAt = 0;
 		kuangguSince = 0;
 		holdTarget = null;
+		lastVideoMode = false;
+		videoStopped = false;
 	} catch (error) {}
 }

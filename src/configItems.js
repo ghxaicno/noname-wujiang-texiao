@@ -3,6 +3,7 @@ import { FX_CFG, fxKeepLimit } from "./settings.js";
 import { game } from "../../../noname.js";
 import { openTestPanel } from "./panel.js";
 import { toggleGroup } from "./menuCollapse.js";
+import { stopBgm } from "./audio.js";
 
 // —— 设置项文案样式（引擎把 name 当 innerHTML、intro 也按 HTML 插入）——
 function fxStyledName(text, color) {
@@ -52,7 +53,7 @@ function fxStyledIntro(title, lines) {
 
 const FX_ITEMS = {
 	// —— 安全 ——
-	分组安全: fxGroupTitle("安全", "#ffd9d9"),
+	分组安全: fxGroupTitleToggle("安全", "#ffd9d9"),
 	// 放在最前面，与引擎追加的「删除此扩展」拉远距离，避免误点
 	锁定扩展: {
 		name: fxStyledName("锁定扩展（防误删）"),
@@ -78,9 +79,16 @@ const FX_ITEMS = {
 	开启: {
 		name: fxStyledName("启用特效（总开关）", "#ffd54a"),
 		init: true,
+		onclick(value) {
+			game.saveConfig(FX_CFG.enabled, !!value);
+			// 关掉总开关时立刻把接管的背景音交还本体 BGM
+			if (!value) {
+				stopBgm();
+			}
+		},
 		intro: fxStyledIntro("特效总开关（跟测试台「其它 → 特效：开/关」是同一个）", [
 			["开启（默认）", "骨骼特效 / 进度条 / 光环 / 胜利语音都正常"],
-			["关闭", "游戏内全都不播；测试台预览仍能看"],
+			["关闭", "游戏内全都不播（接管的背景音立即交还本体 BGM）；测试台预览仍能看"],
 		]),
 	},
 	特效测试台: {
@@ -223,24 +231,24 @@ const FX_ITEMS = {
 	},
 	预加载素材: {
 		name: fxStyledName("预加载素材"),
-		init: "all",
+		init: "match",
 		item: {
-			all: "全部素材（默认）",
-			match: "仅参战武将",
+			all: "全部素材（≈1.7 GB 贴图）",
+			match: "仅参战武将（默认）",
 			off: "关闭",
 		},
 		intro: fxStyledIntro("开局后台预热素材", [
-			["全部素材（默认）", "开局就把所有素材载入，首播都流畅；占内存最多"],
-			["仅参战武将", "只载本局用得到的，省内存"],
+			["仅参战武将（默认）", "只载本局武将用得到的特效素材，省内存；手机（触屏）固定这一档"],
+			["全部素材（≈1.7 GB 贴图）", "高内存： 39 套骨骼 / 131 张贴图全量解码，约 1.7 GB 常驻，低配设备容易卡顿或显存不足"],
 			["关闭", "最省，首播可能卡一下"],
 		]),
 	},
 	贴图闲置释放: {
 		name: fxStyledName("贴图闲置释放"),
-		init: false,
+		init: true,
 		intro: fxStyledIntro("开启后回收闲置素材", [
-			["关闭（默认）", "一直缓存，再播零等待"],
-			["开启", "启用下面两项：先按套数封顶，再按闲置时间回收"],
+			["开启（默认）", "每 15 秒扫一次：先按套数封顶，再按闲置时间回收（正在播的不动）"],
+			["关闭", "一直缓存，再播零等待，但贴图常驻内存"],
 		]),
 	},
 	闲置时间: {
@@ -271,10 +279,10 @@ const FX_ITEMS = {
 	},
 	性能优化: {
 		name: fxStyledName("性能优化"),
-		init: false,
-		intro: fxStyledIntro("不影响画面的纯省开销优化（默认关）", [
-			["开启", "每帧少扫顶点 / 补间零分配 / 同帧复用测量 / 共享 rAF / 全静帧跳过 / 进度条只清脏区 / 预加载分批、音效复用、镜像取景框预热"],
-			["关闭（默认）", "走原来的写法"],
+		init: true,
+		intro: fxStyledIntro("不影响画面的纯省开销优化（默认开）", [
+			["开启（默认）", "每帧少扫顶点 / 补间零分配 / 同帧复用测量 / 共享 rAF / 全静帧跳过 / 进度条只清脏区 / 预加载分批、音效复用、镜像取景框预热"],
+			["关闭", "走原来的写法（开销高一点，画面一样）"],
 		]),
 	},
 	原生性能: {
@@ -308,20 +316,21 @@ const FX_ITEMS = {
 	},
 	特效帧率上限: {
 		name: fxStyledName("特效帧率上限"),
-		init: "off",
+		init: "f30",
 		item: {
-			off: "不限（默认）",
-			f60: "60",
+			f30: "30（默认）",
 			f45: "45",
-			f30: "30",
+			f60: "60",
+			off: "不限",
 		},
-		intro: fxStyledIntro("骨骼动画每秒最多画几帧（省电用）", [
-			["不限（默认）", "跟屏幕刷新率走"],
-			["60 / 45 / 30", "到上限就跳过这一帧；只限骨骼画布，进度条 / 光环不受影响"],
+		intro: fxStyledIntro("骨骼动画与进度条每秒最多画几帧（省电用）", [
+			["30（默认）", "常驻循环层不再按屏幕刷新率空转；静态 / 慢变画面看起来无差别"],
+			["45 / 60 / 不限", "更高帧率选项；不限 = 跟屏幕刷新率走"],
+			["说明", "到上限就跳过这一帧；光环 / 仅 DOM 图标不在限制之内"],
 		]),
 	},
 	// —— 声音 ——
-	分组声音: fxGroupTitle("声音", "#ece7ff"),
+	分组声音: fxGroupTitleToggle("声音", "#ece7ff"),
 	静音动画音效: {
 		name: fxStyledName("静音动画音效"),
 		init: false,
@@ -332,7 +341,17 @@ const FX_ITEMS = {
 	静音背景音: {
 		name: fxStyledName("静音背景音"),
 		init: false,
-		intro: fxStyledIntro("全局关闭背景音接管（本体 BGM 保持不变）"),
+		onclick(value) {
+			game.saveConfig(FX_CFG.muteBgm, !!value);
+			// 静音一开就立刻交还本体 BGM（不用等下一次触发 / 阵亡）
+			if (value) {
+				stopBgm();
+			}
+		},
+		intro: fxStyledIntro("全局关闭背景音接管（本体 BGM 保持不变）", [
+			["开启", "正在播的特效背景音立即交还本体 BGM；之后不再接管"],
+			["关闭（默认）", "技能带背景音时接管，直到阵亡 / 对局结束自动交还"],
+		]),
 	},
 	静音胜利语音: {
 		name: fxStyledName("静音胜利语音"),
@@ -352,11 +371,11 @@ const FX_ITEMS = {
 			this.innerHTML = String(value);
 			game.saveConfig(FX_CFG.sfxVolume, String(value));
 		},
-		intro: fxStyledIntro("在游戏音量基础上再乘一个倍率", [
+		intro: fxStyledIntro("相对本体音量的倍率（不是绝对音量）", [
 			["100（默认）", "完全跟随游戏里的音效音量"],
 			["0", "相当于静音动画音效"],
-			["50 / 150", "减半 / 放大一半"],
-			["范围", "0~200"],
+			["50", "减半"],
+			["范围", "0~200，相对本体音量；超过 100% 的部分会被夹回 100%（本体音量已满时 150 / 200 跟 100 一样响）"],
 		]),
 	},
 	胜利语音音量: {
@@ -372,7 +391,7 @@ const FX_ITEMS = {
 			["100（默认）", "跟随游戏里的音效音量"],
 			["0", "等于静音胜利语音"],
 			["不跟随「音效音量（%）」", "调技能音效的响度不会影响胜利语音"],
-			["范围", "0~200"],
+			["范围", "0~200，相对本体音量；超过 100% 的部分会被夹回 100%"],
 		]),
 	},
 	背景音音量: {
@@ -387,7 +406,7 @@ const FX_ITEMS = {
 		intro: fxStyledIntro("接管后的背景音单独调响度", [
 			["100（默认）", "跟随游戏里的背景音音量"],
 			["0", "相当于静音背景音"],
-			["范围", "0~200"],
+			["范围", "0~200，相对本体背景音音量；超过 100% 的部分会被夹回 100%（本体静音时开到 200% 也没声）"],
 		]),
 	},
 	// —— 预载与内存 ——

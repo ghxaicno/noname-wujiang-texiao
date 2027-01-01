@@ -6,7 +6,7 @@
 import { lib, game, ui, _status } from "../../../noname.js";
 import { FX_ROOT, FX_SMC_FULL } from "./data.js";
 import { recordFxVideoOp } from "./media.js";
-import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, fxHandShiftEnabled, resolvedZIndex, fxPixelRatioCap, layoutBox, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, PROGRESS_FOLLOW_KEYS, fxPerfOn, fxNativePerfOn, fxSharedAdd, fxSharedRemove } from "./settings.js";
+import { isBrowser, fxWarn, fxFxEnabled, fxAnimationAllowed, fxHandShiftEnabled, resolvedZIndex, fxPixelRatioCap, layoutBox, isMediaDisabled, effectiveScale, effectiveOffset, effectiveAspect, layerOverride, PROGRESS_FOLLOW_KEYS, fxPerfOn, fxNativePerfOn, fxSharedAdd, fxSharedRemove, fxAnimPaused, fxFrameIntervalMs } from "./settings.js";
 
 const PROGRESS_DIR = `${FX_ROOT}/image/progress/`;
 const TICK_MS = 200;
@@ -102,11 +102,74 @@ function ready(el) {
 	return !!el && el.complete && el.naturalWidth > 0;
 }
 const frameCache = {};
-function frameSet(name, count) {
-	if (!frameCache[name]) {
-		frameCache[name] = Array.from({ length: count }, (_, i) => image(`caomao/${name}/f${String(i).padStart(4, "0")}.png`));
+// 释放某一组帧（过一次的闪光组、不再用的火焰组）：只丢引用，解码贴图交给 GC
+function releaseFrameGroup(names) {
+	let changed = false;
+	for (const name of Array.isArray(names) ? names : [names]) {
+		if (frameCache[name]) {
+			delete frameCache[name];
+			changed = true;
+		}
+		for (const rel of Array.from(imgCache.keys())) {
+			if (rel.startsWith(`caomao/${name}/`)) {
+				imgCache.delete(rel);
+			}
+		}
 	}
-	return frameCache[name];
+	if (changed) {
+		cmLayer = null;
+		cmLayerKey = "";
+	}
+	return changed;
+}
+// 曹髦帧组按需加载：用到第几帧才解码第几张（以前一上来就把 31 / 48 张全建 Image，约 250 MB）
+function frameAt(name, count, idx) {
+	let set = frameCache[name];
+	if (!set) {
+		set = frameCache[name] = new Array(count);
+	}
+	const i = ((Math.floor(idx) % count) + count) % count;
+	if (!set[i]) {
+		set[i] = image(`caomao/${name}/f${String(i).padStart(4, "0")}.png`);
+	}
+	return set[i];
+}
+// 把整组帧一次全建出来（同时发起加载）：逐帧现解码时那一帧还没加载完就画不出来 → 火焰 / 能量层「一亮一亮」
+function ensureFrameGroup(name, count) {
+	let set = frameCache[name];
+	if (!set) {
+		set = frameCache[name] = new Array(count);
+	}
+	for (let i = 0; i < count; i++) {
+		if (!set[i]) {
+			set[i] = image(`caomao/${name}/f${String(i).padStart(4, "0")}.png`);
+		}
+	}
+	return set;
+}
+// 取当前帧；还没解码好就沿前面的帧往回找一个已能画的（刚出现那几拍不至于空掉）
+function frameAtFallback(name, count, idx, back) {
+	const maxBack = typeof back === "number" ? back : 8;
+	for (let k = 0; k <= maxBack; k++) {
+		const fr = frameAt(name, count, idx - k);
+		if (ready(fr)) {
+			return fr;
+		}
+	}
+	return null;
+}
+// 释放曹髦帧组（不再显示 / 停用时；只丢引用，让浏览器自己回收解码后的贴图）
+function releaseCaomaoFrames() {
+	for (const name of Object.keys(frameCache)) {
+		delete frameCache[name];
+	}
+	for (const rel of Array.from(imgCache.keys())) {
+		if (rel.startsWith("caomao/")) {
+			imgCache.delete(rel);
+		}
+	}
+	cmLayer = null;
+	cmLayerKey = "";
 }
 // 逐帧合成用的小画布（复用，避免每帧 new）
 function scratch(w, h) {
@@ -287,7 +350,9 @@ function readState(me) {
 		return { type: "smc", count: me.countMark("tingwei"), locked: lockedNow };
 	}
 	if (has("pot_weiyan")) {
-		if (!barActiveCheck("weiyan", hasSkill("potzhuangshi"))) {
+		// 忠傲使命成功（觉醒 potzhongao）后壮誓条不再显示 —— 并入同一判定并录制，回放里才不会再冒出来
+		const zhuangshiOn = hasSkill("potzhuangshi") && !(me.awakenedSkills || []).includes("potzhongao");
+		if (!barActiveCheck("weiyan", zhuangshiOn)) {
 			return null;
 		}
 		return { type: "weiyan", left: me.countMark("potzhuangshi_directHit"), right: me.countMark("potzhuangshi_limit") };
@@ -349,6 +414,10 @@ export function barTypeOfMedia(mediaKey) {
 //   · px = 进度条实体右缘到将面右缘的距离 + 6 余量（已经叠了测试台调好的尺寸 / 比例 / 位置）
 export function progressHandShift() {
 	const off = { on: false, px: 0 };
+	// 结算后进度条不再显示，让位也一起还原（录像回放不挡）
+	if (_status && _status.over && !_status.video) {
+		return off;
+	}
 	const me = game && game.me;
 	if (!me || (typeof me.isDead === "function" && me.isDead())) {
 		return off;
@@ -569,8 +638,11 @@ function cmComposite(v, frameIdx) {
 	c.clearRect(0, 0, CM_W, CM_H);
 	const cut = cmCut(v);
 	if (cut < 697) {
-		const fr = frameSet("nengliang", 48)[frameIdx];
-		if (ready(fr)) {
+		if (!frameCache.nengliang) {
+			ensureFrameGroup("nengliang", 48);
+		}
+		const fr = frameAtFallback("nengliang", 48, frameIdx);
+		if (fr) {
 			const t = scratch(CM_W, CM_H);
 			t.drawImage(fr, 16, -11);
 			t.globalCompositeOperation = "destination-in";
@@ -588,8 +660,8 @@ function cmPlayOnce(name, count, start, now, x, y, w, h, ox, oy, sx, sy) {
 	if (idx < 0 || idx >= count) {
 		return false;
 	}
-	const fr = frameSet(name, count)[idx];
-	if (ready(fr)) {
+	const fr = frameAtFallback(name, count, idx);
+	if (fr) {
 		// 位移照方案：蓝层组（dianliang / dianliangshan）右移 16、上移 11；jihuo 火焰层右移 20、上移 43
 		// x / y 轴分开缩（测试台调了「比例」时两个轴倍率不同，不能都拿 w 的比例）
 		g2d.drawImage(fr, x + ox * sx, y + oy * sy, w, h);
@@ -646,37 +718,53 @@ function drawCaomao(x, y, w, h, state, now, v) {
 	const flashOx = 16 + (205 - 258.1);
 	const flashOy = -11 + ((cmAnim.hitY || CM_ARROW_Y[25]) - 500.9);
 	if (cmAnim.dianliang) {
+		if (!frameCache.dianliang) {
+			ensureFrameGroup("dianliang", 18);
+		}
 		if (cmPlayOnce("dianliang", 18, cmAnim.dianliang, now, x, y, w, h, flashOx, flashOy, sx, sy)) {
 			animating = true;
 		} else {
 			cmAnim.dianliang = 0;
+			releaseFrameGroup("dianliang"); // 一次性动画播完就放（不再攒在内存里）
 		}
 	}
 	if (cmAnim.dianliangshan) {
+		if (!frameCache.dianliangshan) {
+			ensureFrameGroup("dianliangshan", 6);
+		}
 		if (cmPlayOnce("dianliangshan", 6, cmAnim.dianliangshan, now, x, y, w, h, flashOx, flashOy, sx, sy)) {
 			animating = true;
 		} else {
 			cmAnim.dianliangshan = 0;
+			releaseFrameGroup("dianliangshan");
 		}
 	}
+	// 火焰 / 金光循环帧：24fps 逐帧，靠调用方（drawFrame）在曹髦条显示期间保持 rAF
+	// （帧率仍受「特效帧率上限」约束，默认 30；2.0 曾改成静止靠 200ms tick，实测一顿一顿地闪 → 改回常驻）
 	if (state.count >= 99) {
-		// 99：换 jihuo（常驻循环）
-		const jFrames = frameSet("jihuo", 31);
-		const jIdx = Math.floor(now / FRAME_MS) % Math.max(jFrames.length, 1);
-		const jFr = jFrames[jIdx];
-		if (ready(jFr)) {
+		// 99：jihuo（偏移 +20 / -43）；另一组火焰（jihuoqian）用不上了，放掉
+		if (frameCache.jihuoqian) {
+			releaseFrameGroup("jihuoqian");
+		}
+		if (!frameCache.jihuo) {
+			ensureFrameGroup("jihuo", 31);
+		}
+		const jFr = frameAtFallback("jihuo", 31, Math.floor(now / FRAME_MS));
+		if (jFr) {
 			g2d.drawImage(jFr, x + 20 * sx, y - 43 * sy, w, h);
 		}
-		animating = true;
 	} else {
-		// <99：常驻「激活前火焰」jihuoqian（循环，偏移 +10 / 0）
-		const qFrames = frameSet("jihuoqian", 31);
-		const qIdx = Math.floor(now / FRAME_MS) % Math.max(qFrames.length, 1);
-		const qFr = qFrames[qIdx];
-		if (ready(qFr)) {
+		// <99：jihuoqian（偏移 +10 / 0）；jihuo 用不上，放掉
+		if (frameCache.jihuo) {
+			releaseFrameGroup("jihuo");
+		}
+		if (!frameCache.jihuoqian) {
+			ensureFrameGroup("jihuoqian", 31);
+		}
+		const qFr = frameAtFallback("jihuoqian", 31, Math.floor(now / FRAME_MS));
+		if (qFr) {
 			g2d.drawImage(qFr, x + 10 * sx, y, w, h);
 		}
-		animating = true;
 	}
 	return animating;
 }
@@ -802,18 +890,31 @@ export function progressAnchorMirrored(mediaKey) {
 	return !!(box && box.mirror);
 }
 
-// 画一帧；返回 true = 还需要继续 rAF（曹髦要循环播能量层，或正在播一次性片段）
-function drawFrame(now) {
-	// 原生性能：覆盖层常驻 rAF（曹髦条）限到 ~30fps，视觉无差别
-	if (fxNativePerfOn()) {
-		if (lastOverlayDrawAt && now - lastOverlayDrawAt < 30) {
-			return true;
-		}
-		lastOverlayDrawAt = now;
-	}
+// 画一帧；返回 true = 还需要继续 rAF（过档闪光 / 数值补间还在播）
+// fromRaf = true 表示这次是从 rAF 循环里叫的：被帧率上限跳过时也要继续排下一帧（否则 rAF 当场就断了，只剩 200ms 的 tick）
+function drawFrame(now, fromRaf) {
 	if (!isBrowser) {
 		return false;
 	}
+	// 页面隐藏 / 失焦：这一拍不画（画布保留上一帧），也不起 rAF
+	if (fxAnimPaused()) {
+		return false;
+	}
+	// 结算后不再画（录像回放走自己那一支，测试台预览不受影响）
+	if (!previewType && _status && _status.over && !_status.video) {
+		if (canvas && canvas.style.visibility !== "hidden") {
+			clearOverlay();
+			resetProgressState();
+		}
+		return false;
+	}
+	// 帧率上限（设置项「特效帧率上限」，默认 30）：没到间隔就跳过这一拍
+	// —— 从 rAF 进来的要接着排下一帧（保 30fps）；tick 调用的直接等下一次 tick
+	const gap = Math.max(fxFrameIntervalMs(), fxNativePerfOn() ? 30 : 0);
+	if (gap > 0 && lastOverlayDrawAt && now - lastOverlayDrawAt < gap - 1) {
+		return !!fromRaf;
+	}
+	lastOverlayDrawAt = now;
 	if (!fxFxEnabled() || !fxAnimationAllowed()) {
 		clearOverlay();
 		resetProgressState();
@@ -914,8 +1015,10 @@ function drawFrame(now) {
 		keep = valueBusy(valueAnim.wyL, now) || valueBusy(valueAnim.wyR, now);
 	} else {
 		const v = valueStep(valueAnim.cm, state.count, now);
+		// 曹髦条的能量层 / 火焰是 24fps 循环帧 → 显示期间保持 rAF（跟 1.7 一样）
+		// （2.0 一度改成「只在闪光 / 补间时跑 rAF、静止走 200ms tick」，实测火焰一亮一亮 → 改回）
 		drawCaomao(x, y, w, h, state, now, v);
-		keep = true; // 能量层是循环动画 → 常驻 rAF
+		keep = true;
 	}
 	valueSnap = false;
 	g2d.restore();
@@ -944,7 +1047,7 @@ function drawFrame(now) {
 function rafLoop(now) {
 	rafId = null;
 	try {
-		if (drawFrame(now)) {
+		if (drawFrame(now, true)) {
 			if (fxPerfOn()) {
 				rafId = -1;
 				fxSharedAdd(rafLoop);
@@ -961,11 +1064,43 @@ function rafLoop(now) {
 		}
 	}
 }
+// 曹髦条现在是不是真的在显示（决定曹髦帧组留不留）
+function caomaoBarActive() {
+	if (previewType) {
+		return previewType === "caomao" && !isMediaDisabled(barKey("caomao"));
+	}
+	if (!fxFxEnabled() || !fxAnimationAllowed()) {
+		return false;
+	}
+	const me = game && game.me;
+	if (!me || (typeof me.isDead === "function" && me.isDead())) {
+		return false;
+	}
+	if (isMediaDisabled(barKey("caomao"))) {
+		return false;
+	}
+	const state = readState(me);
+	return !!(state && state.type === "caomao");
+}
+// 结算收尾（src/settle.js）：把遮罩层收起来 + 释放曹髦帧组
+export function hideProgressOverlay() {
+	previewType = null;
+	clearOverlay();
+	resetProgressState();
+	if (Object.keys(frameCache).length) {
+		releaseCaomaoFrames();
+	}
+}
+
 function tick() {
 	if (!isBrowser) {
 		return;
 	}
 	try {
+		// 曹髦帧组只在曹髦条显示时持有：换将 / 失去技能 / 停用 / 关总开关 / 结算后就释放
+		if (Object.keys(frameCache).length && !caomaoBarActive()) {
+			releaseCaomaoFrames();
+		}
 		if (rafId !== null && rafId !== undefined) {
 			return;
 		}
@@ -999,11 +1134,16 @@ export function stopProgressWatcher() {
 		rafId = null;
 	}
 	fxSharedRemove(rafLoop);
+	if (progressResizeObserver) {
+		progressResizeObserver.disconnect();
+		progressResizeObserver = null;
+	}
 	if (canvas && canvas.parentNode) {
 		canvas.parentNode.removeChild(canvas);
 	}
 	canvas = null;
 	g2d = null;
-	cmLayer = null;
+	releaseCaomaoFrames();
+	imgCache.clear();
 	resetProgressState();
 }
